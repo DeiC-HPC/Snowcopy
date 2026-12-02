@@ -1,4 +1,4 @@
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -212,7 +212,7 @@ impl ProgressBarUi {
                         };
                         match &ev {
                             UiEvent::Println(msg) => {
-                                let timestamp = Zoned::now().strftime("%H:%M:%S");
+                                let timestamp = ZonedDateTime::now().strftime("%H:%M:%S");
                                 if inner.is_terminal {
                                     inner.mp.println(format!("[{}] {}", timestamp, msg)).unwrap();
                                 } else {
@@ -235,9 +235,9 @@ impl ProgressBarUi {
             inner.completed.store(true, Ordering::SeqCst);
             if !inner.is_terminal {
                 if inner.destination_checker_visible.load(Ordering::SeqCst) {
-                    eprintln!("[{}] Total:    {}", Zoned::now().strftime("%H:%M:%S"), inner.destination_checker_pb.message());
+                    eprintln!("[{}] Total:    {}", ZonedDateTime::now().strftime("%H:%M:%S"), inner.destination_checker_pb.message());
                 }
-                eprintln!("[{}] Transfer: {}: {}", Zoned::now().strftime("%H:%M:%S"), inner.transfer_pb.prefix(), inner.transfer_pb.message());
+                eprintln!("[{}] Transfer: {}: {}", ZonedDateTime::now().strftime("%H:%M:%S"), inner.transfer_pb.prefix(), inner.transfer_pb.message());
             }
         });
         (ui_tx, handle)
