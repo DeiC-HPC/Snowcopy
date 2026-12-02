@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::terminal::{Clear, ClearType};
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -15,7 +15,9 @@ use ratatui::{
     widgets::{Block, Borders, Clear as TuiClear, List, ListItem, ListState, Paragraph},
     Terminal,
 };
+use std::collections::VecDeque;
 use std::io;
+use std::time::Duration;
 use util_layer::{ConfigModeConfig, Endpoint, EndpointConfig};
 
 pub fn run(config: ConfigModeConfig) -> Result<()> {
@@ -263,6 +265,84 @@ impl App {
         self.input_mode = InputMode::Normal;
         save_config(&self.config, self.config_path.clone())
     }
+
+    pub(crate) fn insert_pasted(&mut self, text: &str) {
+        let text = sanitize_paste(text);
+        if self.selected_field == Field::Name {
+            self.edit_buffer
+                .extend(text.chars().filter(|c| c.is_ascii_alphanumeric()));
+        } else {
+            self.edit_buffer.push_str(&text);
+        }
+    }
+}
+
+// Keeps only the first line/cell of pasted text, so a paste never spills into other
+fn sanitize_paste(text: &str) -> String {
+    // Tabs are ignored entirely (e.g. indentation copied along with a key).
+    let text: String = text.chars().filter(|&c| c != '\t').collect();
+    text.trim()
+        .split(|c: char| c.is_control())
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+// Detect if the event is regular typing or a paste
+fn is_text_input(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+        && !(key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT))
+}
+
+//Windows does not support Event::Paste, so this method detects a past as fast burst of KeyEvents
+fn collect_key_burst(first: KeyEvent, pending: &mut VecDeque<Event>) -> Result<Vec<KeyEvent>> {
+    const PASTE_GAP: Duration = Duration::from_millis(30); //TODO JON: optimal value? Works great on my machine :) Dunno, if an elite typer could trigger it. But its unlikely during config.
+
+    let mut burst = vec![first];
+    let mut wait = if matches!(first.code, KeyCode::Tab | KeyCode::Enter) {
+        PASTE_GAP
+    } else {
+        Duration::ZERO
+    };
+    loop {
+        while let Some(Event::Key(key)) = pending.front() {
+            if key.kind == KeyEventKind::Press {
+                burst.push(*key);
+            }
+            pending.pop_front();
+        }
+        if !pending.is_empty() {
+            // A non-key event (mouse, resize, ...) ends the burst.
+            break;
+        }
+        if burst.len() >= 2 {
+            wait = PASTE_GAP;
+        }
+        if !event::poll(wait)? {
+            break;
+        }
+        pending.push_back(event::read()?);
+    }
+    Ok(burst)
+}
+
+// Turns a key burst into pasted text
+fn burst_to_paste_text(burst: &[KeyEvent]) -> Option<String> {
+    if burst.len() < 2 || !burst.iter().any(is_text_input) {
+        return None;
+    }
+    Some(
+        burst
+            .iter()
+            .filter_map(|k| match k.code {
+                KeyCode::Char(c) if is_text_input(k) => Some(c),
+                KeyCode::Tab => Some('\t'),
+                KeyCode::Enter => Some('\n'),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 fn run_app<B: Backend>(terminal: &mut Terminal<B>, config_path: Option<std::path::PathBuf>) -> Result<()> 
@@ -281,22 +361,36 @@ where
         app.input_mode = InputMode::Editing;
     }
 
+    let mut pending: VecDeque<Event> = VecDeque::new();
+    // Keys from a non-paste burst, handled one at a time (e.g. auto-repeated Backspace).
+    let mut queued_keys: VecDeque<KeyEvent> = VecDeque::new();
+
     loop {
         terminal.draw(|f| ui(f, &mut app))?;
 
-        let event = event::read()?;
+        let event = match queued_keys.pop_front() {
+            Some(key) => Event::Key(key),
+            None => match pending.pop_front() {
+                Some(event) => event,
+                None => event::read()?,
+            },
+        };
         if let Event::Paste(text) = event {
             if let InputMode::Editing = app.input_mode {
-                if app.selected_field == Field::Name {
-                    app.edit_buffer
-                        .extend(text.chars().filter(|c| c.is_ascii_alphanumeric()));
-                } else {
-                    app.edit_buffer.push_str(&text);
-                }
+                app.insert_pasted(&text);
             }
         } else if let Event::Key(key) = event {
             if key.kind != KeyEventKind::Press {
                 continue;
+            }
+            if matches!(app.input_mode, InputMode::Editing) && queued_keys.is_empty() {
+                let burst = collect_key_burst(key, &mut pending)?;
+                if let Some(text) = burst_to_paste_text(&burst) {
+                    app.insert_pasted(&text);
+                    continue;
+                }
+                // Not a paste: handle the first key now, the rest on the next iterations.
+                queued_keys.extend(burst.into_iter().skip(1));
             }
             match app.input_mode {
                 InputMode::Normal => match key.code {
@@ -398,7 +492,7 @@ where
                     KeyCode::Char('k') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
                         app.edit_buffer.clear();
                     }
-                    KeyCode::Char(c) => {
+                    KeyCode::Char(c) if is_text_input(&key) => {
                         if app.selected_field == Field::Name {
                             if c.is_ascii_alphanumeric() {
                                 app.edit_buffer.push(c);
@@ -962,4 +1056,79 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             .as_ref(),
         )
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn chars(s: &str) -> Vec<KeyEvent> {
+        s.chars()
+            .map(|c| match c {
+                '\t' => press(KeyCode::Tab, KeyModifiers::NONE),
+                '\n' => press(KeyCode::Enter, KeyModifiers::NONE),
+                c => press(KeyCode::Char(c), KeyModifiers::NONE),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn single_key_is_not_a_paste() {
+        assert_eq!(burst_to_paste_text(&chars("a")), None);
+        assert_eq!(burst_to_paste_text(&chars("\t")), None);
+    }
+
+    #[test]
+    fn repeated_navigation_keys_are_not_a_paste() {
+        let burst = vec![
+            press(KeyCode::Backspace, KeyModifiers::NONE),
+            press(KeyCode::Backspace, KeyModifiers::NONE),
+        ];
+        assert_eq!(burst_to_paste_text(&burst), None);
+    }
+
+    #[test]
+    fn tabs_in_paste_are_ignored() {
+        let text = burst_to_paste_text(&chars("AKIA123\tsecret456")).unwrap();
+        assert_eq!(sanitize_paste(&text), "AKIA123secret456");
+    }
+
+    #[test]
+    fn leading_tabs_and_spaces_are_ignored() {
+        let text = burst_to_paste_text(&chars("\t\t     QDU8X7YV610FJK2WE5IR ")).unwrap();
+        assert_eq!(sanitize_paste(&text), "QDU8X7YV610FJK2WE5IR");
+    }
+
+    #[test]
+    fn trailing_and_leading_newlines_are_dropped() {
+        let text = burst_to_paste_text(&chars("\nmykey\n")).unwrap();
+        assert_eq!(sanitize_paste(&text), "mykey");
+    }
+
+    #[test]
+    fn ctrl_char_is_not_text_but_altgr_is() {
+        assert!(!is_text_input(&press(KeyCode::Char('v'), KeyModifiers::CONTROL)));
+        assert!(is_text_input(&press(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        )));
+        assert!(is_text_input(&press(KeyCode::Char('A'), KeyModifiers::SHIFT)));
+    }
+
+    #[test]
+    fn insert_pasted_filters_name_field() {
+        let mut app = App::new(AppConfig::default(), None);
+        app.selected_field = Field::Name;
+        app.insert_pasted("my-endpoint 1\nother");
+        assert_eq!(app.edit_buffer, "myendpoint1");
+
+        app.edit_buffer.clear();
+        app.selected_field = Field::Url;
+        app.insert_pasted("https://example.com/\r\n");
+        assert_eq!(app.edit_buffer, "https://example.com/");
+    }
 }
