@@ -245,14 +245,14 @@ fn create_and_sign_req<T: S3ConfigTrait>(ctx: Arc<T>, canonical_uri: &String, qu
     let host = url_parsed.host_str().unwrap_or("");
 
     let credential_scope = CredentialScope {
-        timestamp: chrono::Utc::now(),
+        timestamp: jiff::Timestamp::now(),
         region: endpoint.s3_region.clone(),
         service: "s3".to_string(),
     };
 
     let mut signed_headers : HashMap<String, String> = HashMap::new();
     signed_headers.insert("host".to_string(), host.to_string());
-    signed_headers.insert("x-amz-date".to_string(), credential_scope.timestamp.format("%Y%m%dT%H%M%SZ").to_string());
+    signed_headers.insert("x-amz-date".to_string(), credential_scope.timestamp.strftime("%Y%m%dT%H%M%SZ").to_string());
 
     for (key, value) in header_map {
         signed_headers.insert(key.to_string(), value.to_string());

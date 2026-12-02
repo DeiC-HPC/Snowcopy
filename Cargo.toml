@@ -23,7 +23,7 @@ aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-ve
 aws-smithy-runtime-api = "1.11.6"
 aws-smithy-types = "1.4.7"
 bytes = "1"
-chrono = "0.4.44"
+jiff = "1"
 clap = { version = "4.5.54", features = ["derive"] }
 crossterm = "0.29.0"
 directories = "6.0"

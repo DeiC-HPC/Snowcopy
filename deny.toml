@@ -10,3 +10,10 @@ allow = [
     "Zlib",
     "EUPL-1.2",
 ]
+
+[advisories]
+ignore = [
+    # testcontainers (only used for testing and thus not shipped) depends on astral-tokio-tar.
+    # Remove this ignore once there is a new version with a fix. PR working on it: https://github.com/testcontainers/testcontainers-rs/pull/1006
+    { id = "RUSTSEC-2026-0440", reason = "transitive via testcontainers (dev-only); no upstream fix released yet" },
+]
