@@ -21,7 +21,7 @@ use util_layer::cc_util::CommandCenterEvent;
 use util_layer::constants::METADATA_FETCH_AND_COMPARISON_CHANNEL_LIMIT_DOWNLOAD;
 use util_layer::download::{FileCompletionTracker, WriteMsg};
 use util_layer::error_codes::UserFacingError;
-use util_layer::error_codes::ErrorCode::{DiskIoError, RequestFailure, ServerStateChangeDuringExecution, SkippedInvalidKeysDownload};
+use util_layer::error_codes::ErrorCode::{DiskIoError, RequestFailure, ServerStateChangeDuringExecution, SkippedInvalidKeysDownload, UserFacingIntegrityError};
 use util_layer::retry::retry_on_failure_async;
 use util_layer::snow_errors::SnowCopyError;
 use util_layer::snowcopy_result::SnowcopyResult;
@@ -203,6 +203,7 @@ fn should_download_object(object: &mut S3Object) -> bool {
 
 async fn download_object(pool_client: Arc<HyperClient>, config: Arc<DownloadConfig>, object: S3Object, req_sem: Arc<Semaphore>, cc_sender: UnboundedSender<CommandCenterEvent>, download_file_concurrency: usize, disk_write_tx: Sender<WriteMsg>, cancellation_token: CancellationToken) {
     let multipart_integrity_verification = !config.md5_checksum_integrity_is_disabled && reconstructable_multipart_etag(&object);
+    let integrity_checking_possible = object.sha256_checksum.is_some();
 
     if object.size == 0 {
         let mut file = match File::create(&object.local_path) {
@@ -219,7 +220,7 @@ async fn download_object(pool_client: Arc<HyperClient>, config: Arc<DownloadConf
         }
 
         cc_sender.send(CommandCenterEvent::FileTransferred()).expect("Failed to send message");
-    } else if (object.size > DOWNLOAD_MULTIPART_THRESHOLD as i64 && !object.sha256_checksum.is_none()) || multipart_integrity_verification { //if sha256_checksum is present without multipart-etag download the simple way
+    } else if multipart_integrity_verification || (config.md5_checksum_integrity_is_disabled && object.size > DOWNLOAD_MULTIPART_THRESHOLD as i64) || (!integrity_checking_possible && object.size > DOWNLOAD_MULTIPART_THRESHOLD as i64) { //if sha256_checksum is present without multipart-etag download the simple way
         let file_path = object.local_path.clone();
         let key = object.aws_uri_encoded_key.clone();
         let total_size = object.size as u64;
@@ -265,7 +266,7 @@ async fn download_object(pool_client: Arc<HyperClient>, config: Arc<DownloadConf
                 let integrity_result = download_files_in_part_and_check_integrity(&pool_client, &config, &object, &req_sem, &cc_sender, &disk_write_tx, multipart_integrity_verification, &key, total_size, file, chunk_size, num_parts, hash_algo, cancellation_token).await;
 
                 if let Err(e) = integrity_result {
-                    cc_sender.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Failed to download file: {}. Error: {}", object.key, e)))).expect("Failed to send message. This should never happen.");
+                    cc_sender.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(UserFacingIntegrityError, format!("Failed to download file: {}. Error: {}", object.key, e)))).expect("Failed to send message. This should never happen.");
                 }
             }
 
@@ -297,7 +298,7 @@ async fn download_object(pool_client: Arc<HyperClient>, config: Arc<DownloadConf
                 let integrity_result = download_full_file_and_check_integrity(pool_client, config, object.clone(), req_sem, cc_sender.clone(), disk_write_tx, file_info, canonical_uri, query_uri, cancellation_token).await;
 
                 if let Err(e) = integrity_result {
-                    cc_sender.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Failed to download file: {}. Error: {}", object.key, e)))).expect("Failed to send message. This should never happen.");
+                    cc_sender.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(UserFacingIntegrityError, format!("Failed to download file: {}. Error: {}", object.key, e)))).expect("Failed to send message. This should never happen.");
                 }
             },
 

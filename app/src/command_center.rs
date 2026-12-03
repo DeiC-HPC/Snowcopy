@@ -183,7 +183,7 @@ impl CC for CommandCenter {
                 ui.finish(&Status::Finished.to_string()); //This must be done after the UI thread is done, as we experienced incorrect reporting due to race conditions otherwise
             }
 
-            if mode == Mode::Download && file_transferred_count > 0 && file_transferred_count != total_integrity_checked_files {
+            if mode == Mode::Download && ((file_transferred_count > 0 && file_transferred_count != total_integrity_checked_files) || stats) {
                 println!("Total files integrity checked: {}/{}", total_integrity_checked_files, file_transferred_count);
             }
 
