@@ -1,10 +1,15 @@
 mod common;
 
+use crate::common::test_constants::{DEFAULT_S3_PROFILE, S3_ACCESS_KEY, S3_SECRET_KEY};
 use crate::common::test_constants::{S3_ACCESS_KEY, S3_SECRET_KEY};
 use aws_sdk_s3::primitives::ByteStream;
 use common::test_environment::get_default_test_env;
+use openssl::rand::rand_bytes;
+use openssl::sha::sha256;
 use std::collections::HashMap;
+use util_layer::constants;
 use util_layer::constants::CHUNK_SIZE;
+use util_layer::error_codes::ErrorCode;
 
 #[tokio::test]
 async fn test_upload_with_multipart() {
@@ -249,4 +254,54 @@ async fn test_download_notices_change_in_already_downloaded_file() {
     let counts = env.proxy_handler.get_counts().await.unwrap();
     assert_eq!(counts.GET, 5, "{}", output.get_combined_logs()); //one to list objects, one to download the file
     assert!(output.get_combined_logs().contains("Transferred: 1/1 files"), "{}", output.get_combined_logs());
+}
+
+#[tokio::test]
+async fn test_download_of_large_single_chunk_upload_works() {
+    let env = get_default_test_env().await;
+
+    let key = "object key";
+
+    let s3_client = common::s3_test_client::create_aws_sdk_client(S3_ACCESS_KEY, S3_SECRET_KEY, format!("http://127.0.0.1:{}", env.minio_host_port).as_str(), "us-east-1").await;
+    s3_client.create_bucket().bucket(&env.unique_bucket).send().await.unwrap();
+
+    let payload_size : usize = 50 * 1024 * 1024;
+    assert!(payload_size > constants::DOWNLOAD_MULTIPART_THRESHOLD as usize);
+
+    let mut data = vec![0_u8; payload_size];
+    rand_bytes(&mut data).unwrap();
+    let sha256_hex = hex::encode(sha256(&data));
+    s3_client.put_object().bucket(&env.unique_bucket).key(key)
+        .body(ByteStream::from(data))
+        .metadata("mtime", "1790671696.0000000")
+        .metadata(constants::PAYLOAD_SHA256_METADATA_KEY, sha256_hex)
+        .send().await.unwrap();
+
+    let output = env.snowcopy_download_bucket_to_download_folder();
+    assert!(output.get_combined_logs().contains("Transferred: 1/1 files"), "{}", output.get_combined_logs());
+    assert!(output.get_combined_logs().contains("Total files integrity checked: 1/1"), "{}", output.get_combined_logs());
+}
+
+#[tokio::test]
+async fn test_download_of_large_single_chunk_upload_should_be_caught() {
+    let env = get_default_test_env().await;
+
+    let key = "object key";
+
+    let s3_client = common::s3_test_client::create_aws_sdk_client(S3_ACCESS_KEY, S3_SECRET_KEY, format!("http://127.0.0.1:{}", env.minio_host_port).as_str(), "us-east-1").await;
+    s3_client.create_bucket().bucket(&env.unique_bucket).send().await.unwrap();
+
+    let payload_size : usize = 50 * 1024 * 1024;
+    assert!(payload_size > constants::DOWNLOAD_MULTIPART_THRESHOLD as usize);
+    let mut data = vec![0_u8; payload_size];
+    rand_bytes(&mut data).unwrap();
+
+    s3_client.put_object().bucket(&env.unique_bucket).key(key)
+        .body(ByteStream::from(data))
+        .metadata("mtime", "1790671696.0000000")
+        .metadata(constants::PAYLOAD_SHA256_METADATA_KEY, "COMPLETELY RANDOM SHA256 THAT SHOULD BE CAUGHT")
+        .send().await.unwrap();
+
+    let output = env.run_snowcopy_command(format!("cp {}:{} {} -v --stats", DEFAULT_S3_PROFILE, env.unique_bucket, env.test_file_handler.download_folder().to_str().unwrap()));
+    assert!(output.is_failure(ErrorCode::UserFacingIntegrityError));
 }

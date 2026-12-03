@@ -22,7 +22,7 @@ use util_layer::cc_util::CommandCenterEvent;
 use util_layer::cc_util::CommandCenterEvent::FatalErrorEvent;
 use util_layer::constants::METADATA_FETCH_AND_COMPARISON_CHANNEL_LIMIT_DOWNLOAD;
 use util_layer::download::WriteMsg;
-use util_layer::error_codes::ErrorCode::{DiskIoError, RequestFailure, ServerStateChangeDuringExecution, SkippedInvalidKeysDownload};
+use util_layer::error_codes::ErrorCode::{DiskIoError, RequestFailure, ServerStateChangeDuringExecution, SkippedInvalidKeysDownload, UserFacingIntegrityError};
 use util_layer::error_codes::UserFacingError;
 use util_layer::snowcopy_result::SnowcopyResult;
 use util_layer::traits::{HttpExecutor, HyperHttpExecutor};

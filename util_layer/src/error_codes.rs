@@ -8,6 +8,7 @@ pub enum ErrorCode {
     HttpUnsafeError = 5,
     SkippedInvalidKeysDownload = 6,
     AlphaFileSizeLimitExceeded = 7,
+    UserFacingIntegrityError = 8,
 }
 
 impl ErrorCode {

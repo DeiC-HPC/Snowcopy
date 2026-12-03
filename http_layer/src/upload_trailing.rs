@@ -59,13 +59,13 @@ pub fn create_streaming_req_trailing_checksum(
     file_sem: Arc<Semaphore>,
 ) -> Result<Request<StreamingBody>, SnowCopyError> {
     let credential_scope = CredentialScope {
-        timestamp: chrono::Utc::now(),
+        timestamp: jiff::Timestamp::now(),
         region: ctx.endpoint.s3_region.clone(),
         service: "s3".to_string(),
     };
 
-    let amz_date = credential_scope.timestamp.format("%Y%m%dT%H%M%SZ").to_string();
-    let date_y_m_d = credential_scope.timestamp.format("%Y%m%d").to_string();
+    let amz_date = credential_scope.timestamp.strftime("%Y%m%dT%H%M%SZ").to_string();
+    let date_y_m_d = credential_scope.timestamp.strftime("%Y%m%d").to_string();
     let credential_scope_str = format!(
         "{}/{}/s3/aws4_request",
         date_y_m_d,

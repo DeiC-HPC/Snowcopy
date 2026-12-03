@@ -15,10 +15,11 @@ tracing-subscriber = { workspace = true }
 walkdir = { workspace = true }
 indicatif = { workspace = true }
 sysinfo = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 hex = { workspace = true }
 tokio-util = { workspace = true }
 serde = { workspace = true }
+openssl = { workspace = true }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 jemallocator = { workspace = true }

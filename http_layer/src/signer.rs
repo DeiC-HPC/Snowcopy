@@ -7,7 +7,7 @@ use util_layer::EndpointConfig;
 use util_layer::constants::{AMZ_CHUNK_SIGNATURE_HEADER, AMZ_TRAILER_SIGNATURE, AWS_CHUNK_PAYLOAD_ALGORITHM, AWS_CHUNK_TRAILER_ALGORITHM, EMPTY_PAYLOAD_SHA256};
 
 pub struct CredentialScope {
-    pub(crate) timestamp: chrono::DateTime<chrono::Utc>,
+    pub(crate) timestamp: jiff::Timestamp,
     pub(crate) region: String,
     pub(crate) service: String,
 }
@@ -134,7 +134,7 @@ pub fn get_s3_auth_header_and_signature(
         payload_sha256
     );
 
-    let date_y_m_d = credential_scope.timestamp.format("%Y%m%d").to_string();
+    let date_y_m_d = credential_scope.timestamp.strftime("%Y%m%d").to_string();
     let credential_scope_str = format!(
         "{}/{}/{}/aws4_request",
         date_y_m_d,
@@ -144,7 +144,7 @@ pub fn get_s3_auth_header_and_signature(
 
     let hex_sha256 = sha256_hex(canonical_request.as_bytes());
 
-    let timestamp_iso = credential_scope.timestamp.format("%Y%m%dT%H%M%SZ").to_string();
+    let timestamp_iso = credential_scope.timestamp.strftime("%Y%m%dT%H%M%SZ").to_string();
     let string_to_sign = push_elements_to_string_newline_separated(
         &[algorithm,
         timestamp_iso.as_str(),
