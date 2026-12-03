@@ -131,7 +131,7 @@ async fn download_object(
     http_executor: Arc<dyn HttpExecutor>,
     object: Arc<S3Object>,
 ) {
-    let multipart_integrity_verification = ctx.md5_checksum_integrity_is_disabled && reconstructable_multipart_etag(&object);
+    let multipart_integrity_verification = !ctx.md5_checksum_integrity_is_disabled && reconstructable_multipart_etag(&object);
     let checksum_sha256_not_none = object.sha256_checksum.is_some();
 
     if (object.size > DOWNLOAD_MULTIPART_THRESHOLD as i64 && checksum_sha256_not_none) || multipart_integrity_verification { //if sha256_checksum is present without multipart-etag download the simple way
