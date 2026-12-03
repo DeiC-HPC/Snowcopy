@@ -16,13 +16,14 @@ use util_layer::snow_errors::SnowCopyError;
 use util_layer::traits::HttpExecutor;
 use util_layer::{DownloadConfig, FileInfo, ResponseStreamingBody};
 
-pub async fn download_file_range(start: u64, end: u64, config: Arc<DownloadConfig>, executor: &Arc<dyn HttpExecutor>, req_sem: Arc<Semaphore>, canonical_uri: &String, query_uri: &String, fd : Arc<File>, disk_write_tx: Sender<WriteMsg>, tracker: Arc<FileCompletionTracker>, hash_algo : IntegrityAlgorithm, cc_tx: UnboundedSender<CommandCenterEvent>) -> Result<(u64, Option<String>), SnowCopyError> {
+pub async fn download_file_range(start: u64, end: u64, config: Arc<DownloadConfig>, executor: &Arc<dyn HttpExecutor>, req_sem: Arc<Semaphore>, canonical_uri: &String, fd : Arc<File>, disk_write_tx: Sender<WriteMsg>, tracker: Arc<FileCompletionTracker>, hash_algo : IntegrityAlgorithm, cc_tx: UnboundedSender<CommandCenterEvent>) -> Result<(u64, Option<String>), SnowCopyError> {
     let range = format!("bytes={}-{}", start, end);
     let mut header_map : HashMap<String, String> = HashMap::new();
     header_map.insert(signer::get_amz_content_header(AWS_ALGORITHM), EMPTY_PAYLOAD_SHA256.to_string());
     header_map.insert("range".to_string(), range);
+    let query_uri = String::new();
 
-    let req = create_and_sign_req(config.clone(), canonical_uri, query_uri, None, Method::GET, &header_map)?;
+    let req = create_and_sign_req(config.clone(), canonical_uri, &query_uri, None, Method::GET, &header_map)?;
 
     let req_permit = req_sem.acquire().await.expect("Should never fail");
     let resp = send_request(executor.clone(), req, cc_tx, config.verbose).await?;
@@ -36,9 +37,14 @@ pub async fn download_file_range(start: u64, end: u64, config: Arc<DownloadConfi
 
     let mut body = resp.body;
 
-    let (bytes_read, hash) = download_body_to_buffer_and_offload_to_disk_writers(start, fd, disk_write_tx, &mut body, tracker, (end - start + 1) as usize, hash_algo).await?;
+    let (bytes_read, hash) = download_body_to_buffer_and_offload_to_disk_writers(start, fd, disk_write_tx, &mut body, tracker.clone(), (end - start + 1) as usize, hash_algo).await?;
 
     if bytes_read != end - start + 1 {
+        //There is an error with the request, so we cannot trust the data we have written to disk.
+        //We roll back the written bytes tracker by the amount we have written.
+        //A retry of this method would track the whole range again.
+        //Notice that we use a shared tracker for the whole file, so other tasks reference the same tracker
+        tracker.roll_back_written_bytes_tracker_by_amount(bytes_read);
         return Err(SnowCopyError::RetryableError(format!("Partial download failed. Expected {} bytes, got {}", end - start + 1, bytes_read)));
     }
 
@@ -151,7 +157,11 @@ pub async fn get_file(config: Arc<DownloadConfig>, file_info: Arc<FileInfo>, cli
         total_size: file_info.file_size,
     });
 
-    let (_bytes_read, hash_value) = download_body_to_buffer_and_offload_to_disk_writers(0, file_arc.clone(), disk_write_tx, &mut body, tracker, file_info.file_size as usize, IntegrityAlgorithm::SHA256).await?;
+    let (bytes_read, hash_value) = download_body_to_buffer_and_offload_to_disk_writers(0, file_arc.clone(), disk_write_tx, &mut body, tracker, file_info.file_size as usize, IntegrityAlgorithm::SHA256).await?;
+
+    if bytes_read != file_info.file_size {
+        return Err(SnowCopyError::RetryableError(format!("Partial download failed. Expected {} bytes, got {}", file_info.file_size, bytes_read)));
+    }
 
     drop(req_permit);
 

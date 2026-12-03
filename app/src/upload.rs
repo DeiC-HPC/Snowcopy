@@ -19,8 +19,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use util_layer::cc_util::{CommandCenterEvent, Status};
 use util_layer::constants;
-use util_layer::constants::CHUNK_SIZE;
-use util_layer::error_codes::ErrorCode::{DiskIoError, RequestFailure, Unknown};
+use util_layer::constants::{ALPHA_FILE_SIZE_UPLOAD_LIMIT, CHUNK_SIZE};
+use util_layer::error_codes::ErrorCode::{AlphaFileSizeLimitExceeded, DiskIoError, RequestFailure, Unknown};
 use util_layer::error_codes::UserFacingError;
 use util_layer::retry::retry_on_failure_async;
 use util_layer::snowcopy_result::SnowcopyResult;
@@ -68,7 +68,7 @@ pub(crate) async fn upload(ctx: Arc<UploadConfig>, s3client: Arc<S3Client>, cc_t
         files_to_upload_stream = filter_already_existing_files(&ctx, &cc_tx, &s3client, files_to_upload_stream, cancellation_token.clone());
     }
 
-    let runtime = Arc::new(UploadRuntime { //TODO JON: I'm unsure if the internals should be wrapped in Arc as well.
+    let runtime = Arc::new(UploadRuntime {
         file_sem : Arc::new(active_file_io_sem),
         req_sem,
         buffer_pool : Arc::new(buffer_pool),
@@ -190,7 +190,7 @@ pub(crate) async fn upload_each_chunk_with_retry(ctx: &Arc<UploadConfig>, runtim
                     runtime_clone.cc_tx.send(CommandCenterEvent::PartTransferred(metrics)).expect("Failed to send message to command center. Should never happen.");
                 }
                 Err(e) => {
-                    CommandCenterEvent::FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Error uploading part {} of file {}: {}", part_number, file_info_clone.file_path.to_str().unwrap(), e)));
+                    runtime_clone.cc_tx.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Error uploading part {} of file {}: {}", part_number, file_info_clone.file_path.to_str().unwrap(), e)))).expect("Failed to send message to command center. Should never happen.");
                 }
             }
         });
@@ -204,7 +204,7 @@ fn filter_already_existing_files(ctx: &Arc<UploadConfig>, cc_tx: &UnboundedSende
 
     let checker_client = client.clone();
     let checker_bucket = ctx.bucket.clone();
-    let checker_task_sem = Arc::new(Semaphore::new(200)); //TODO Jon: we want this to be very fast, but there is also an issue of too many connections and exceeding ulimit. I'm unsure how this should be handled. Furthermore, how can the users understand? Is it really a problem with many connections? _req_sem was very slow on my local pc.
+    let checker_task_sem = Arc::new(Semaphore::new(200));
     let cc_tx_checker = cc_tx.clone();
 
     tokio::spawn(async move {
@@ -294,6 +294,10 @@ pub async fn walk_directory_async(base_path: PathBuf, cc_tx: UnboundedSender<Com
         let file_size = metadata.len();
         let modified_time = metadata.modified().ok();
 
+        if report_file_too_large(&base_path, &cc_tx, file_size, ALPHA_FILE_SIZE_UPLOAD_LIMIT) {
+            return rx;
+        }
+
         cc_tx.send(CommandCenterEvent::FileDiscovered(file_size)).expect("Failed to send message to command center. Should never happen.");
 
         let key = base_path.file_name().unwrap().to_string_lossy().into_owned();
@@ -327,6 +331,10 @@ pub async fn walk_directory_async(base_path: PathBuf, cc_tx: UnboundedSender<Com
                         let modified_time = metadata.modified().ok();
                         let file_path = entry.path().to_path_buf();
 
+                        if report_file_too_large(&file_path, &cc_tx, file_size, ALPHA_FILE_SIZE_UPLOAD_LIMIT) {
+                            continue
+                        }
+
                         let relative_path = file_path.strip_prefix(&base_path_for_relative)
                             .expect("base_path_for_relative should be a prefix of file_path. This error should never occur.");
 
@@ -340,7 +348,7 @@ pub async fn walk_directory_async(base_path: PathBuf, cc_tx: UnboundedSender<Com
                     }
                 }
                 Err(e) => {
-                    let io_error = io::Error::new(io::ErrorKind::Other, e); //TODO Jon, is this correct error type? I guess there might be some permission issues that could hit here? Not sure how to handle it.
+                    let io_error = io::Error::new(io::ErrorKind::Other, e);
                     tx.blocking_send(Err(io_error)).expect("Failed to send message. Should never happen.");
                 }
             }
@@ -353,8 +361,19 @@ pub async fn walk_directory_async(base_path: PathBuf, cc_tx: UnboundedSender<Com
     rx
 }
 
+fn report_file_too_large(base_path: &PathBuf, cc_tx: &UnboundedSender<CommandCenterEvent>, file_size: u64, file_size_limit: u64) -> bool {
+    if file_size > file_size_limit {
+        cc_tx.send(CommandCenterEvent::Log(format!("SKIPPING file {} because it is too large ({} bytes). This is only an alpha limitation.", base_path.display(), file_size))).expect("Failed to send message to command center. Should never happen.");
+        cc_tx.send(CommandCenterEvent::ErrorEvent(UserFacingError::new(AlphaFileSizeLimitExceeded, format!("One more files skipped due to size limit of {} bytes (~50GB) in alpha", file_size_limit)))).expect("Failed to send message. This should never happen.");
+
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::traits::UploadRuntime;
     use crate::upload::UploadTrait;
     use crate::upload_multipart::MultipartUpload;
@@ -373,7 +392,7 @@ mod tests {
     use util_layer::cc_util::CommandCenterEvent;
     use util_layer::error_codes::ErrorCode::DiskIoError;
     use util_layer::traits::{MockFileHandler, MockFileObject, MockHttpExecutor};
-    use util_layer::{EndpointConfig, FileInfo, HttpExecutorResponse, HttpExecutorStreamingResponse, TransferMethod, UploadConfig};
+    use util_layer::{EndpointConfig, FileInfo, HttpExecutorResponse, HttpExecutorStreamingResponse, UploadConfig};
     const MOCK_OPEN_FILE_ERROR_MSG: &'static str = "mock open failure";
 
     // SinglePart
@@ -450,9 +469,8 @@ mod tests {
                 CommandCenterEvent::PartTransferred(_) => {
                     saw_part_transferred = true;
                 }
-                CommandCenterEvent::FileTransferred(bytes) => {
+                CommandCenterEvent::FileTransferred() => {
                     saw_file_transferred = true;
-                    assert_eq!(bytes, expected_file_size);
                 }
                 CommandCenterEvent::FatalErrorEvent(err) => {
                     saw_fatal_error = true;
@@ -544,9 +562,8 @@ mod tests {
                 CommandCenterEvent::PartTransferred(_) => {
                     saw_part_transferred = true;
                 }
-                CommandCenterEvent::FileTransferred(bytes) => {
-                    saw_file_transferred = true;
-                    assert_eq!(bytes, expected_file_size);
+                CommandCenterEvent::FileTransferred() => {
+                    saw_file_transferred = true;    //TODO LND: Removed assert - reevaluate test
                 }
                 CommandCenterEvent::FatalErrorEvent(err) => {
                     panic!("unexpected fatal error: {:?}", err);
@@ -559,6 +576,36 @@ mod tests {
         assert!(saw_file_transferred);
     }
 
+    #[test]
+    fn sends_limit_error_event() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        report_file_too_large(
+            &PathBuf::from("large_file.zip"),
+            &tx,
+            100,
+            50, //limit lower than file
+        );
+
+        //log event
+        let event = rx.try_recv().unwrap();
+        match event {
+            CommandCenterEvent::Log(msg) => {
+                assert!(msg.contains("large_file.zip"));
+            }
+            _ => panic!("Expected Log event"),
+        }
+
+        //error event
+        let event = rx.try_recv().unwrap();
+        match event {
+            CommandCenterEvent::ErrorEvent(error) => {
+                assert_eq!(error.code(), AlphaFileSizeLimitExceeded);
+            }
+            _ => panic!("Expected Error event"),
+        }
+    }
+
     // Test Helper functions
     fn test_upload_config(config: Option<UploadConfig>) -> UploadConfig {
         config.unwrap_or(
@@ -569,11 +616,10 @@ mod tests {
                     s3_url: String::from("https://localhost.test"),
                     s3_region: String::from("us-east-1"),
                 },
-                md5_checksum_upload: false,
-                transfer_method: TransferMethod::TokioSelfMade,
+                md5_checksum_integrity_is_disabled: false,
                 file_limit_overwrite: None,
                 req_limit_overwrite: None,
-                silent: false,
+                quiet: false,
                 stats: false,
                 trailing_chunk_size: 0,
                 trailing: false,
@@ -588,7 +634,7 @@ mod tests {
     }
 
     fn test_file_info(file_size: u64) -> Arc<FileInfo> {
-        Arc::new(FileInfo{
+        Arc::new(FileInfo {
             file_path: PathBuf::new(),
             file_size,
             key: String::new(),

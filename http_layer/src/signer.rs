@@ -3,8 +3,8 @@ use openssl::pkey::PKey;
 use openssl::sha::sha256;
 use openssl::sign::Signer;
 use std::collections::HashMap;
-use util_layer::constants::{AMZ_CHUNK_SIGNATURE_HEADER, AMZ_TRAILER_SIGNATURE, AWS_CHUNK_PAYLOAD_ALGORITHM, AWS_CHUNK_TRAILER_ALGORITHM, EMPTY_PAYLOAD_SHA256};
 use util_layer::EndpointConfig;
+use util_layer::constants::{AMZ_CHUNK_SIGNATURE_HEADER, AMZ_TRAILER_SIGNATURE, AWS_CHUNK_PAYLOAD_ALGORITHM, AWS_CHUNK_TRAILER_ALGORITHM, EMPTY_PAYLOAD_SHA256};
 
 pub struct CredentialScope {
     pub(crate) timestamp: chrono::DateTime<chrono::Utc>,
@@ -249,7 +249,6 @@ pub fn aws_chunked_trailer_encoded_length(
     total += 1;                  // "0"
     total += sig_header_overhead; // ";chunk-signature=<sig>"
     total += 2;                  // "\r\n" after header line
-    //total += 2;                  // "\r\n" empty line before trailers
 
     // 3) Trailing headers (raw, NOT in a chunk wrapper):
     //    "<trailerName>:<value>\r\n"

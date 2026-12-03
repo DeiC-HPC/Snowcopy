@@ -16,7 +16,7 @@ pub struct UploadRuntime {
     pub req_sem: Semaphore,
     pub buffer_pool: Arc<BufferPool>,
     pub cc_tx: UnboundedSender<CommandCenterEvent>,
-    pub cancellation_token: CancellationToken
+    pub cancellation_token: CancellationToken,
 }
 
 pub trait DownloadTrait {

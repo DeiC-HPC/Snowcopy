@@ -148,14 +148,22 @@ impl RetryableError for SnowCopyError {
             SnowCopyError::S3(e) => e.is_retryable(),
             SnowCopyError::Aws(_) => true, // Conservatively retry AWS SDK errors
             SnowCopyError::Http(s) => {
-                // Retryable HTTP status codes:
-                // 408: Request Timeout
-                // 429: Too Many Requests / Slow Down
-                // 500: Internal Server Error
-                // 502: Bad Gateway
-                // 503: Service Unavailable
-                // 504: Gateway Timeout
-                matches!(*s, 408 | 429 | 500 | 502 | 503 | 504)
+                // We want to retry on most HTTP status codes.
+                // If there is a bit corrupted in a status 200 code response, we still want to retry.
+                // If everything goes well, then we should receive a nice S3 response we can act on.
+                // But http errors are general failure in this context, so we retry them all.
+                // Thus, we retry on everything else than 4xx where we are sure that resending
+                // does not change anything.
+
+                // 400 (Bad Request): The client sent an invalid request. Fix the issue in the request before trying again.
+                // 401 (Unauthorized): Authentication is required or failed. Fix the authentication issue before trying again (e.g. get a fresh token).
+                // 403 (Forbidden): The client lacks permission to access the resource. Retrying will not change the server’s response. Fix the authorization issue such as getting a new a token with additional scopes before trying again.
+                // 404 (Not Found): The requested resource does not exist. Retrying will not succeed unless the resource becomes available later due to some background processing.
+                // 405 (Method Not Allowed): The HTTP method used is not supported. Retrying with the same method will not resolve the issue.
+                // 409 (Conflict): Indicates a conflict in the request such as unique constraints for referential integrity. Retrying without addressing the conflict will continue to fail.
+                // 422 (Unprocessable Entity): The server understands the request but cannot process it due to semantic errors. Fix the issue in the request before trying again.
+
+                !matches!(*s, 400 | 401 | 403 | 404 | 405 | 409 | 422 )
             }
             SnowCopyError::Transport(_) => {
                 // Transport errors like "connection closed before full body" are often retryable
@@ -181,14 +189,9 @@ impl RetryableError for SnowCopyError {
                 false
             }
             SnowCopyError::Hyper(_) => {
-                // Hyper errors can be retryable depending on the cause, but for simplicity
-                // many are treated as retryable in this context (like connection resets)
-                //TODO JON: is there any case where this is meaningless to retry?
                 true
             }
             SnowCopyError::MissingRequiredHeader(_) => {
-                // For multipart UploadPart, a missing ETag means we cannot complete
-                // the multipart upload. Retrying the part is usually safe.
                 true
             }
 
@@ -471,7 +474,7 @@ impl fmt::Display for S3Error {
             S3Error::IncorrectNumberOfFilesInPostRequest => "POST requires exactly one file upload per request.",
             S3Error::InlineDataTooLarge => "Inline data exceeds the maximum allowed size.",
             S3Error::InternalError => "We encountered an internal error. Please try again.",
-            S3Error::InvalidAccessKeyId => "The AWS access key ID you provided does not exist in our records.",
+            S3Error::InvalidAccessKeyId => "The AWS access key ID you provided does not exist in our records. Is your S3 Access Key correctly configured?",
             S3Error::InvalidAddressingHeader => "You must address the anonymous role.",
             S3Error::InvalidArgument => "Invalid Argument",
             S3Error::InvalidBucketName => "The specified bucket is not valid.",
@@ -521,7 +524,7 @@ impl fmt::Display for S3Error {
             S3Error::RequestTimeout => "Your socket connection to the server was not read from or written to within the timeout period.",
             S3Error::RequestTimeTooSkewed => "The difference between the requested time and the server's time is too large.",
             S3Error::RequestTorrentOfBucketError => "Requesting the torrent file of a bucket is not permitted.",
-            S3Error::SignatureDoesNotMatch => "The request signature the s3 server calculated does not match the signature snowcopy provided.",
+            S3Error::SignatureDoesNotMatch => "The request signature the s3 server calculated does not match the signature snowcopy provided. Is your S3 Secret Key correctly configured?",
             S3Error::ServiceUnavailable => "Reduce your request rate.",
             S3Error::SlowDown => "Reduce your request rate.",
             S3Error::TemporaryRedirect => "You are being redirected to the bucket while optimization is taking place.",

@@ -15,10 +15,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{self, Receiver, UnboundedSender};
-use tokio::task::{JoinHandle, JoinSet};
 use tokio::task;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use util_layer::cc_util::CommandCenterEvent;
+use util_layer::cc_util::CommandCenterEvent::FatalErrorEvent;
 use util_layer::constants::METADATA_FETCH_AND_COMPARISON_CHANNEL_LIMIT_DOWNLOAD;
 use util_layer::download::WriteMsg;
 use util_layer::error_codes::ErrorCode::{DiskIoError, RequestFailure, ServerStateChangeDuringExecution, SkippedInvalidKeysDownload};
@@ -121,10 +122,7 @@ async fn download_objects_from_stream(
         });
     }
 
-    //TODO Jon: should we just check for errors here and react to them? But we would still like a general way to deal with errors and present them to the user. It could be that the command center did not care about errors at all. But the functioning program execution only
-    //TODO Jon: The object streams could propagate their errors and then we would have a single place that all errors are propagated to.
-    //TODO JON: The current design have us calling FATAL_ERROR, but still having to return an error. Its ugly because its hard to understand the error flow.
-    while let Some(_) = join_set.join_next().await {}
+        while let Some(_) = join_set.join_next().await {}
 }
 
 async fn download_object(
@@ -133,7 +131,7 @@ async fn download_object(
     http_executor: Arc<dyn HttpExecutor>,
     object: Arc<S3Object>,
 ) {
-    let multipart_integrity_verification = ctx.md5_checksum_integrity && reconstructable_multipart_etag(&object);
+    let multipart_integrity_verification = ctx.md5_checksum_integrity_is_disabled && reconstructable_multipart_etag(&object);
     let checksum_sha256_not_none = object.sha256_checksum.is_some();
 
     if (object.size > DOWNLOAD_MULTIPART_THRESHOLD as i64 && checksum_sha256_not_none) || multipart_integrity_verification { //if sha256_checksum is present without multipart-etag download the simple way
@@ -153,7 +151,7 @@ async fn fetch_object_metadata_and_filter_already_downloaded(config: &Arc<Downlo
 
     let checker_client = client.clone();
     let checker_bucket = config.bucket.clone();
-    let checker_task_sem = Arc::new(Semaphore::new(200)); //TODO JON: auto tuned?
+    let checker_task_sem = Arc::new(Semaphore::new(200)); //TODO: Should be set via autotuning
     let cc_sender = cc_tx.clone();
 
     tokio::spawn(async move {
@@ -280,8 +278,7 @@ pub fn spawn_global_writers(
                 match msg {
                     Some((file, offset, data, tracker)) => {
                         if let Err(e) = &file.write_at_offset(&data, offset) {
-                            eprintln!("write error: {}", e); //TODO JON: Should we just retry? But what kind of local IO error would benefit from that?
-                            //probably panic?
+                            cc_sender.send(FatalErrorEvent(UserFacingError::new(DiskIoError, format!("Failed to write data: {}", e)))).expect("Failed to send message. This should never happen.");
                         } else {
                             tracker.complete_write(&file, data.len(), cc_sender.clone());
                             cc_sender.send(CommandCenterEvent::PartTransferred(data.len() as u64)).unwrap();
@@ -339,7 +336,7 @@ mod tests {
     use util_layer::traits::MockHttpExecutor;
     use util_layer::{
         DownloadConfig, EndpointConfig, HttpExecutorResponse, HttpExecutorStreamingResponse,
-        S3Object, TransferMethod,
+        S3Object,
     };
 
     // Helper functions
@@ -351,12 +348,11 @@ mod tests {
                 s3_url: String::from("https://localhost.test"),
                 s3_region: String::from("us-east-1"),
             },
-            md5_checksum_integrity: true,
-            transfer_method: TransferMethod::TokioSelfMade,
+            md5_checksum_integrity_is_disabled: true,
             file_limit_overwrite: None,
             req_limit_overwrite: None,
             download_concurrency_overwrite: None,
-            silent: false,
+            quiet: false,
             stats: false,
             use_unsafe_http: true,
             verbose: false,

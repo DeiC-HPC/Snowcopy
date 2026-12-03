@@ -1,19 +1,19 @@
-use crate::{load_config, save_config, AppConfig};
+use crate::{AppConfig, load_config, save_config};
 use anyhow::{Context, Result};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::terminal::{Clear, ClearType};
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{
+    Terminal,
     backend::{Backend, CrosstermBackend},
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear as TuiClear, List, ListItem, ListState, Paragraph},
-    Terminal,
 };
 use std::io;
 use util_layer::{ConfigModeConfig, Endpoint, EndpointConfig};
@@ -666,11 +666,11 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 .split(body_chunks[1]);
 
             let fields = [
-                (Field::Name, "Name", endpoint.name.as_str()),
+                (Field::Name, "Profile Name", endpoint.name.as_str()),
                 (Field::AccessKey, "S3 Access Key", endpoint.config.as_ref().map(|c| c.s3_access_key.as_str()).unwrap_or("")),
                 (Field::SecretKey, "S3 Secret Key", endpoint.config.as_ref().map(|c| c.s3_secret_key.as_str()).unwrap_or("")),
                 (Field::Url, "S3 URL", endpoint.config.as_ref().map(|c| c.s3_url.as_str()).unwrap_or("")),
-                (Field::Region, "S3 Region (non-aws s3 servers commonly use us-east-1)", endpoint.config.as_ref().map(|c| c.s3_region.as_str()).unwrap_or("")),
+                (Field::Region, "S3 Region (leave default unless targeting AWS)", endpoint.config.as_ref().map(|c| c.s3_region.as_str()).unwrap_or("")),
             ];
 
             for (idx, (field, label, value)) in fields.iter().enumerate() {
@@ -772,7 +772,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 endpoint.name.as_str()
             };
             let example_text = format!(
-                "Examples\nup:   snowcopy my-local-folder {}:my-s3-bucket\ndown: snowcopy {}:my-s3-bucket my-local-folder",
+                "Examples\nupload:   snowcopy cp my-local-folder {}:my-s3-bucket\ndownload: snowcopy cp {}:my-s3-bucket my-local-folder",
                 name, name
             );
             let example = Paragraph::new(example_text)

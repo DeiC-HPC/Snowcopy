@@ -23,8 +23,12 @@ impl FileCompletionTracker {
                 file.flush().expect("Should never fail");
                 let _ = file.set_modified(mtime); //I expect this to never fail, but we don't want to react to any error
             }
-            cc_sender.send(CommandCenterEvent::FileTransferred(self.total_size)).expect("Should never fail");
+            cc_sender.send(CommandCenterEvent::FileTransferred()).expect("Should never fail");
         }
+    }
+
+    pub fn roll_back_written_bytes_tracker_by_amount(&self, amount: u64) {
+        self.pending_bytes_to_be_written.fetch_add(amount, Ordering::SeqCst);
     }
 }
 

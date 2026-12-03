@@ -66,5 +66,5 @@ async fn upload_with_multipart(multipart: &MultipartUpload, file: Arc<dyn FileOb
         .collect();
 
     multipart.aws_client.complete_multipart_upload(&multipart.ctx.bucket, &*multipart.file_info.key, &upload_id, completed_parts).await.unwrap();
-    let _ = multipart.runtime.cc_tx.send(CommandCenterEvent::FileTransferred(multipart.file_info.file_size));
+    let _ = multipart.runtime.cc_tx.send(CommandCenterEvent::FileTransferred());
 }

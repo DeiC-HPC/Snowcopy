@@ -142,7 +142,7 @@ impl MultipartDownload {
                         let cc_sender = cc_sender.clone();
 
                         async move {
-                            http_layer::download::download_file_range(start, end, config, &http_executor, req_sem, &canonical_uri, &query_uri, file, disk_write_tx, tracker, hash_algo, cc_sender).await
+                            http_layer::download::download_file_range(start, end, config, &http_executor, req_sem, &canonical_uri, file, disk_write_tx, tracker, hash_algo, cc_sender).await
                         }
                     }, cc_sender.clone(), format!("Downloading part (bytes {} to {}) of {}", start, end, canonical_uri)) => res,
 

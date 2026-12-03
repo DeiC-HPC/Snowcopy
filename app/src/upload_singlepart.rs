@@ -4,11 +4,11 @@ use http_layer::upload_trailing::create_streaming_req_trailing_checksum;
 use std::pin::Pin;
 use std::sync::Arc;
 use util_layer::cc_util::CommandCenterEvent;
+use util_layer::error_codes::ErrorCode::{DiskIoError, RequestFailure};
+use util_layer::error_codes::UserFacingError;
 use util_layer::retry::retry_on_failure_async;
 use util_layer::traits::{FileHandler, FileObject, HttpExecutor};
 use util_layer::{FileInfo, UploadConfig};
-use util_layer::error_codes::ErrorCode::DiskIoError;
-use util_layer::error_codes::UserFacingError;
 
 pub struct SingleUpload {
     ctx: Arc<UploadConfig>,
@@ -81,8 +81,10 @@ async fn small_file_upload(upload: &SingleUpload, file: Arc<dyn FileObject>) {
         Ok(metrics) => {
             let file_size = upload.file_info.file_size;
             upload.runtime.cc_tx.send(CommandCenterEvent::PartTransferred(metrics.1)).expect("Failed to send message to command center. Should never happen.");
-            upload.runtime.cc_tx.send(CommandCenterEvent::FileTransferred(file_size)).expect("Failed to send message to command center. Should never happen.");
+            upload.runtime.cc_tx.send(CommandCenterEvent::FileTransferred()).expect("Failed to send message to command center. Should never happen.");
         },
-        Err(e) => panic!("Error uploading file {}: {}", upload.file_info.file_path.to_str().unwrap(), e),
+        Err(e) => {
+            upload.runtime.cc_tx.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Error uploading file {}: {}", upload.file_info.file_path.to_str().unwrap(), e)))).expect("Failed to send message to command center. Should never happen.");
+        },
     }
 }

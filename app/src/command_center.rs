@@ -1,4 +1,4 @@
-use crate::ui::{ProgressBarUi, Ui, UiEvent};
+use crate::ui::{ProgressBarUi, UiEvent};
 use std::cmp::PartialEq;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
@@ -43,7 +43,7 @@ pub trait CC {
 }
 
 pub struct CommandCenter {
-    silent : bool,
+    quiet: bool,
     stats: bool,
     mode: Mode,
     cancellation_token_of_all_ongoing_tasks: tokio_util::sync::CancellationToken,
@@ -53,7 +53,7 @@ pub struct CommandCenter {
 impl CommandCenter {
     pub fn new_upload(config: &util_layer::UploadConfig, cancellation_token_of_all_ongoing_tasks : tokio_util::sync::CancellationToken) -> Self {
         CommandCenter {
-            silent: config.silent,
+            quiet: config.quiet,
             stats: config.stats,
             mode: Mode::Upload,
             cancellation_token_of_all_ongoing_tasks
@@ -62,7 +62,7 @@ impl CommandCenter {
 
     pub fn new_download(config: &util_layer::DownloadConfig, cancellation_token_of_all_ongoing_tasks : tokio_util::sync::CancellationToken) -> Self {
         CommandCenter {
-            silent: config.silent,
+            quiet: config.quiet,
             stats: config.stats,
             mode: Mode::Download,
             cancellation_token_of_all_ongoing_tasks
@@ -71,7 +71,7 @@ impl CommandCenter {
     
     pub fn new_list(_config: &util_layer::ListConfig, cancellation_token_of_all_ongoing_tasks : tokio_util::sync::CancellationToken) -> Self {
         CommandCenter {
-            silent: true, //This will make command_center not print any information. The list function will print the list of objects.
+            quiet: true, //This will make command_center not print any information. The list function will print the list of objects.
             stats: false,
             mode: Mode::List,
             cancellation_token_of_all_ongoing_tasks
@@ -80,7 +80,7 @@ impl CommandCenter {
 
     pub fn new_remove(_config: &util_layer::RemoveConfig, cancellation_token_of_all_ongoing_tasks : tokio_util::sync::CancellationToken, verbose_mode: bool) -> Self {
         CommandCenter {
-            silent: !verbose_mode, //This will make command_center not print any information. TODO JON: Make progress bar for deletion
+            quiet: !verbose_mode, //This will make command_center not print any information.
             stats: false,
             mode: Mode::Remove,
             cancellation_token_of_all_ongoing_tasks
@@ -92,7 +92,7 @@ impl CC for CommandCenter {
     fn start(&self) -> (UnboundedSender<CommandCenterEvent>, JoinHandle<SnowcopyResult>) {
         let (cc_tx, mut cc_rx) = tokio::sync::mpsc::unbounded_channel::<CommandCenterEvent>();
 
-        let (ui, ui_tx, ui_handle) = if self.silent {
+        let (ui, ui_tx, ui_handle) = if self.quiet {
             (None, UiSender::Noop(NoopUiSender), None)
         } else {
             let ui = ProgressBarUi::new();
@@ -102,6 +102,7 @@ impl CC for CommandCenter {
 
         let mode = self.mode.clone();
         let stats = self.stats;
+        let _quiet = self.quiet;
         let cancellation_token_of_all_ongoing_tasks = self.cancellation_token_of_all_ongoing_tasks.clone();
         let handle = tokio::task::spawn(async move {
             let mut file_transferred_count = 0u64;
@@ -117,9 +118,9 @@ impl CC for CommandCenter {
                     CommandCenterEvent::PartTransferred(amount) => {
                         let _ = ui_tx.send(UiEvent::TransferredData(amount));
                     }
-                    CommandCenterEvent::FileTransferred(bytes) => {
+                    CommandCenterEvent::FileTransferred() => {
                         file_transferred_count += 1;
-                        let _ = ui_tx.send(UiEvent::FileTransferred(bytes));
+                        let _ = ui_tx.send(UiEvent::FileTransferred());
                     }
                     CommandCenterEvent::FileDiscovered(bytes) => {
                         let _ = ui_tx.send(UiEvent::FileDiscovered(bytes));
@@ -128,17 +129,12 @@ impl CC for CommandCenter {
                         let _ = ui_tx.send(UiEvent::FileAlreadyAtTarget(bytes));
                     }
                     CommandCenterEvent::StatusChanged(status) => {
-                        if let Status::Transferring = status { //TODO JON: Who should be responsible of this knowledge? CC should now, but its the discovery threads, that knows, whom sends the message.
-                            // When we switch to transferring, we know that all discovered files
-                            // are either already at target or will be transferred.
-                            let _ = ui_tx.send(UiEvent::DiscoveryFinished);
-                        }
                         let _ = ui_tx.send(UiEvent::Message(status.to_string()));
                     }
                     CommandCenterEvent::Log(string) => {
                         let _ = ui_tx.send(UiEvent::Println(string));
                     }
-                    CommandCenterEvent::RetryRequested(tx, attempts, _time, message) => { //TODO Jon: later we should add some metrics and use them to get an idea of the entire stack
+                    CommandCenterEvent::RetryRequested(tx, attempts, _time, message) => {
                         if attempts > MAX_RETRY {
                             let _ = ui_tx.send(UiEvent::Println(format!(
                                 "{}: Retry amount {} exceeded MAX_RETRY {}. Not retrying.",
@@ -153,7 +149,7 @@ impl CC for CommandCenter {
 
                         let _ = tx.send(delay);
                     }
-                    CommandCenterEvent::FileIntegrityChecked(checked) => { //TODO JON: This could be part of FileTransferred, but it have some issues with getting the information elegantly to the independent writer threads
+                    CommandCenterEvent::FileIntegrityChecked(checked) => {
                         if checked{
                             total_integrity_checked_files += 1;
                         }
@@ -176,9 +172,10 @@ impl CC for CommandCenter {
             //We are out of the loop, the program is terminating:
             if stats {
                 ui_tx.send(UiEvent::Println(format!("Total files completed: {}", file_transferred_count))).expect("Should never fail");
+                ui_tx.send(UiEvent::Println(format!("Total retries: {}", total_retries))).expect("Should never fail");
             }
 
-            drop(ui_tx); //This allows the UI task to exit gracefully
+            drop(ui_tx); //This triggers the ui thread to shut down
             if let Some(ui_handle) = ui_handle {
                 let _ = ui_handle.await;
             }
@@ -188,9 +185,6 @@ impl CC for CommandCenter {
 
             if mode == Mode::Download && file_transferred_count > 0 && file_transferred_count != total_integrity_checked_files {
                 println!("Total files integrity checked: {}/{}", total_integrity_checked_files, file_transferred_count);
-            }
-            if total_retries > 0 { //TODO Jon: Should this just be part of UI bar? Yeeesss
-                println!("Total retries: {}", total_retries);
             }
 
             SnowcopyResult {fatal_error, error}
