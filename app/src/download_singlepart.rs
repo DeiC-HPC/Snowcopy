@@ -60,6 +60,7 @@ async fn download_full_file_and_check_integrity(download: &SinglepartDownload) -
         modified_time: download.object.modified_time,
     });
 
+
     let result = select! {
         _ = download.runtime.cancellation_token.cancelled() => {
             return Err(SnowCopyError::Canceled);
@@ -84,7 +85,8 @@ async fn download_full_file_and_check_integrity(download: &SinglepartDownload) -
     match result {
         Ok(hash) => {
             if let Some(sha256) = hash {
-                if let Some(ref sha256_expected) = download.object.sha256_checksum {
+                if download.object.sha256_checksum.is_some() {
+                    let sha256_expected = download.object.sha256_checksum.as_ref().unwrap();
                     if *sha256_expected != sha256 {
                         let error_msg = format!(
                             "Integrity check failed for {}. Expected {}, got {}",

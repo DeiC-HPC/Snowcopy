@@ -5,9 +5,10 @@ use std::sync::Arc;
 use tokio::select;
 use tokio::task::JoinSet;
 use util_layer::cc_util::CommandCenterEvent;
+use util_layer::cc_util::CommandCenterEvent::FatalErrorEvent;
 use util_layer::constants::DOWNLOAD_MULTIPART_THRESHOLD;
 use util_layer::download::FileCompletionTracker;
-use util_layer::error_codes::ErrorCode::DiskIoError;
+use util_layer::error_codes::ErrorCode::{DiskIoError, RequestFailure, UserFacingIntegrityError};
 use util_layer::error_codes::UserFacingError;
 use util_layer::retry::retry_on_failure_async;
 use util_layer::snow_errors::SnowCopyError;
@@ -56,13 +57,13 @@ impl MultipartDownload {
                     part_hashes[part_index as usize] = hash; //Maintain part order to ensure correct integrity verification
                 }
                 Ok(Err(SnowCopyError::Canceled)) => {
-                    return Ok(()); //TODO JON: What is the best option here?
+                    return Ok(());
                 }
                 Ok(Err(e)) => {
-                    panic!("Part download failed for {}: {}", self.object.aws_uri_encoded_key, e);
+                    return Err(e);
                 }
                 Err(e) => {
-                    panic!("Join error for {}: {}", self.object.aws_uri_encoded_key, e);
+                    self.runtime.cc_tx.send(FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Failed to join tasks: {e}")))).expect("Failed to send fatal error event");
                 }
             }
         }
@@ -187,7 +188,6 @@ impl DownloadTrait for MultipartDownload {
             self.runtime.cc_tx.send(CommandCenterEvent::Log(format!("Skipping integrity check for file: {}, etag: {}", key, self.object.etag.clone().unwrap()))).expect("Failed to send message"); //TODO JON: add a deeper log level
         }
         let num_parts = (total_size + chunk_size - 1) / chunk_size;
-        //TODO JON: if we are validating integrity, then the etag suffix is the number of parts. We can fail early here if there is a mismatch between the number of parts and the expected number of parts based on the etag suffix. Not sure how we should handle that case, though
 
         let hash_algo = if self.multipart_integrity_verification {
             IntegrityAlgorithm::MD5
@@ -197,17 +197,23 @@ impl DownloadTrait for MultipartDownload {
 
         let integrity_result = self.download_files_in_part_and_check_integrity(file.clone(), chunk_size, num_parts, hash_algo.clone()).await;
 
-        if let Err(IntegrityError(msg)) = integrity_result {
-            self.runtime.cc_tx.send(CommandCenterEvent::Log(format!("Failed to verify {}: {}. Attempting again as it might have been corrupted during transfer.", self.object.key, msg))).expect("Failed to send message. This should never happen.");
+        match integrity_result {
+            Ok(()) => {},
 
-            let integrity_result = self.download_files_in_part_and_check_integrity(file, chunk_size, num_parts, hash_algo).await;
+            Err(IntegrityError(msg)) => {
+                self.runtime.cc_tx.send(CommandCenterEvent::Log(format!("Failed to verify {}: {}. Attempting again as it might have been corrupted during transfer.", self.object.key, msg))).expect("Failed to send message. This should never happen.");
 
-            if let Err(e) = integrity_result {
-                self.runtime.cc_tx.send(CommandCenterEvent::Log(format!("Failed to verify {}: {}. Its likely that there is something with the metadata, the network or the s3 storage system.", self.object.key, e))).expect("Failed to send message. This should never happen.");
-                //TODO JON: exit with different exit code, when we are done. When we figure out how to cancel / exit the program. I would assume that we send this info to the command center
+                let integrity_result = self.download_files_in_part_and_check_integrity(file.clone(), chunk_size, num_parts, hash_algo.clone()).await;
+
+                if let Err(e) = integrity_result {
+                    self.runtime.cc_tx.send(FatalErrorEvent(UserFacingError::new(UserFacingIntegrityError, format!("Failed to download file: {}. Error: {}", self.object.key, e)))).expect("Failed to send message. This should never happen.");
+                }
             }
 
-            return;
+            Err(e) => {
+                self.runtime.cc_tx.send(FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Failed to download file: {}. Error: {}", self.object.key, e)))).expect("Failed to send message. This should never happen.");
+                return;
+            }
         }
     }
 }

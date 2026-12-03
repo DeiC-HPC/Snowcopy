@@ -10,6 +10,7 @@ use http_layer::integrity::reconstructable_multipart_etag;
 use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,9 +133,24 @@ async fn download_object(
     object: Arc<S3Object>,
 ) {
     let multipart_integrity_verification = !ctx.md5_checksum_integrity_is_disabled && reconstructable_multipart_etag(&object);
-    let checksum_sha256_not_none = object.sha256_checksum.is_some();
+    let integrity_checking_possible = object.sha256_checksum.is_some();
 
-    if (object.size > DOWNLOAD_MULTIPART_THRESHOLD as i64 && checksum_sha256_not_none) || multipart_integrity_verification { //if sha256_checksum is present without multipart-etag download the simple way
+    if object.size == 0 {
+        let mut file = match File::create(&object.local_path) {
+            Ok(f) => f,
+            Err(e) => {
+                runtime.cc_tx.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(DiskIoError, format!("Failed to create file {:?}: {}", &object.local_path, e)))).expect("Failed to send message. This should never happen.");
+                return;
+            }
+        };
+
+        if let Some(mtime) = object.modified_time {
+            file.flush().expect("Should never fail");
+            let _ = file.set_modified(mtime); //I expect this to never fail, but we don't want to react to any error
+        }
+
+        runtime.cc_tx.send(CommandCenterEvent::FileTransferred()).expect("Failed to send message");
+    } else if multipart_integrity_verification || (ctx.md5_checksum_integrity_is_disabled && object.size > DOWNLOAD_MULTIPART_THRESHOLD as i64) || (!integrity_checking_possible && object.size > DOWNLOAD_MULTIPART_THRESHOLD as i64) { //if sha256_checksum is present without multipart-etag download the simple way
         MultipartDownload::new(ctx, runtime, http_executor, object, multipart_integrity_verification)
             .download_file()
             .await;

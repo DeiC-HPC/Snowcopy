@@ -1,7 +1,6 @@
 mod common;
 
 use crate::common::test_constants::{DEFAULT_S3_PROFILE, S3_ACCESS_KEY, S3_SECRET_KEY};
-use crate::common::test_constants::{S3_ACCESS_KEY, S3_SECRET_KEY};
 use aws_sdk_s3::primitives::ByteStream;
 use common::test_environment::get_default_test_env;
 use openssl::rand::rand_bytes;
