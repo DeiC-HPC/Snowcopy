@@ -13,6 +13,6 @@ http-body-util = { workspace = true }
 tokio = { workspace = true }
 bytes = { workspace = true }
 openssl = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 hex = { workspace = true }
 url = { workspace = true }

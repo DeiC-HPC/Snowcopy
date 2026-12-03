@@ -1,34 +1,34 @@
 use crate::auto_tuning::auto_tune_download;
-use crate::command_center::{CommandCenter, CC};
+use crate::command_center::{CC, CommandCenter};
 use crate::constants::DOWNLOAD_MULTIPART_THRESHOLD;
+use crate::download_multipart::MultipartDownload;
+use crate::download_singlepart::SinglepartDownload;
+use crate::filesystem_checker::is_valid_s3_key_for_local_filesystem;
+use crate::traits::{DownloadRuntime, DownloadTrait};
 use aws_layer::S3Client;
-use http_layer::integrity::{reconstructable_multipart_etag, IntegrityAlgorithm};
-use http_layer::HyperClient;
+use http_layer::integrity::reconstructable_multipart_etag;
 use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedSender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
-use tokio::{select, task};
+use tokio::sync::mpsc::{self, Receiver, UnboundedSender};
+use tokio::task;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use crate::filesystem_checker::is_valid_s3_key_for_local_filesystem;
 use util_layer::cc_util::CommandCenterEvent;
-use util_layer::constants::METADATA_FETCH_AND_COMPARISON_CHANNEL_LIMIT_DOWNLOAD;
-use util_layer::download::{FileCompletionTracker, WriteMsg};
-use util_layer::error_codes::UserFacingError;
-use util_layer::error_codes::ErrorCode::{DiskIoError, RequestFailure, ServerStateChangeDuringExecution, SkippedInvalidKeysDownload};
-use util_layer::retry::retry_on_failure_async;
-use util_layer::snow_errors::SnowCopyError;
-use util_layer::snowcopy_result::SnowcopyResult;
-use util_layer::url_encoder::url_encode_fast;
-use util_layer::{DownloadConfig, FileInfo, S3Object};
-use SnowCopyError::IntegrityError;
 use util_layer::cc_util::CommandCenterEvent::FatalErrorEvent;
+use util_layer::constants::METADATA_FETCH_AND_COMPARISON_CHANNEL_LIMIT_DOWNLOAD;
+use util_layer::download::WriteMsg;
+use util_layer::error_codes::ErrorCode::{DiskIoError, RequestFailure, ServerStateChangeDuringExecution, SkippedInvalidKeysDownload, UserFacingIntegrityError};
+use util_layer::error_codes::UserFacingError;
+use util_layer::snowcopy_result::SnowcopyResult;
+use util_layer::traits::{HttpExecutor, HyperHttpExecutor};
+use util_layer::url_encoder::url_encode_fast;
+use util_layer::{DownloadConfig, S3Object};
 
 /// Ensures that the parent directory of the given path exists.
 /// Uses a cache to avoid redundant filesystem operations.
@@ -47,52 +47,119 @@ fn ensure_parent_dirs_exist(file_path: &Path, created_dirs: &mut HashSet<PathBuf
     Ok(())
 }
 
-pub async fn download(ctx: Arc<DownloadConfig>) -> SnowcopyResult {
+pub async fn run_download(ctx: Arc<DownloadConfig>) -> SnowcopyResult {
     let cancellation_token = CancellationToken::new();
     let cc = CommandCenter::new_download(&ctx, cancellation_token.clone());
     let (cc_tx, cc_handle) = cc.start();
 
     let client = Arc::new(S3Client::new(&ctx.endpoint, cc_tx.clone(), ctx.verbose).await);
+    let hyper_http_executor = Arc::new(HyperHttpExecutor::new(Arc::new(http_layer::build_https_client())));
+
+    download(ctx, client, cc_tx, cc_handle, cancellation_token, hyper_http_executor).await
+}
+
+pub async fn download(
+    ctx: Arc<DownloadConfig>,
+    client: Arc<S3Client>,
+    cc_tx: UnboundedSender<CommandCenterEvent>,
+    cc_handle: JoinHandle<SnowcopyResult>,
+    cancellation_token: CancellationToken,
+    http_executor: Arc<dyn HttpExecutor>,
+) -> SnowcopyResult {
+    let (file_sem, req_sem, download_file_concurrency) = auto_tune_download(ctx.clone(), cc_tx.clone());
+    let task_sem = Arc::new(Semaphore::new(req_sem.available_permits() * 2));
+    let (disk_write_tx, disk_write_rx) = mpsc::channel::<WriteMsg>(2048); //TODO JON: tune + configure buffer size. This matters also for file descriptor limit and memory usage
+
+    spawn_global_writers(disk_write_rx, file_sem.available_permits(), cc_tx.clone(), cancellation_token.clone());
+
     let object_channel = client.stream_head_objects_from_bucket_in_separate_task(&ctx.bucket, &ctx.prefix, &ctx.local_path, cancellation_token.clone()).await;
     let mut object_channel = fetch_object_metadata_and_filter_already_downloaded(&ctx, &cc_tx, client, object_channel, cancellation_token.clone()).await;
 
-    let hyper_client = Arc::new(http_layer::build_https_client());
-    let (file_sem, req_sem, download_file_concurrency) = auto_tune_download(ctx.clone(), cc_tx.clone());
-    let task_sem = Arc::new(Semaphore::new(req_sem.available_permits() * 2));
+    let runtime = Arc::new(DownloadRuntime {
+        req_sem,
+        disk_write_tx: disk_write_tx.clone(),
+        cc_tx: cc_tx.clone(),
+        cancellation_token,
+        download_file_concurrency,
+    });
 
-    let (disk_write_tx, disk_write_rx) = mpsc::channel::<WriteMsg>(2048); //TODO JON: tune + configure buffer size. This matters also for file descriptor limit and memory usage
-    spawn_global_writers(disk_write_rx, file_sem.available_permits(), cc_tx.clone(), cancellation_token.clone());
+    download_objects_from_stream(ctx, &mut object_channel, task_sem, runtime, http_executor).await;
 
-    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut join_set = JoinSet::new();
-
-    //Process objects from bucket
-    while let Some(object) = object_channel.recv().await {
-        //Ensure parent directories exist
-        if let Err(e) = ensure_parent_dirs_exist(&object.local_path, &mut created_dirs) {
-            cc_tx.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(DiskIoError, format!("Failed to create directories for {:?}: {}", object.local_path, e)))).expect("Failed to send message. This should never happen.");
-            continue;
-        }
-
-        let hyper_client_clone = hyper_client.clone();
-        let req_sem = req_sem.clone();
-        let task_sem = task_sem.clone();
-        let cc_tx = cc_tx.clone();
-        let disk_write_tx = disk_write_tx.clone();
-
-        let permit = task_sem.clone().acquire_owned().await.unwrap();
-        let config_clone = ctx.clone();
-        let cancellation_token = cancellation_token.clone();
-
-        join_set.spawn(async move {
-            download_object(hyper_client_clone, config_clone, object, req_sem, cc_tx, download_file_concurrency, disk_write_tx, cancellation_token).await;
-            drop(permit);
-        });
-    }
-    while let Some(_) = join_set.join_next().await {};
     drop(disk_write_tx);
     drop(cc_tx);
     cc_handle.await.unwrap()
+}
+
+async fn download_objects_from_stream(
+    ctx: Arc<DownloadConfig>,
+    object_channel: &mut Receiver<S3Object>,
+    task_sem: Arc<Semaphore>,
+    runtime: Arc<DownloadRuntime>,
+    http_executor: Arc<dyn HttpExecutor>,
+) {
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut join_set = JoinSet::new();
+
+    // Process objects from bucket
+    while let Some(object) = object_channel.recv().await {
+        // Ensure parent directories exist
+        if let Err(e) = ensure_parent_dirs_exist(&object.local_path, &mut created_dirs) {
+            runtime.cc_tx.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(
+                DiskIoError,
+                format!("Failed to create directories for {:?}: {}", object.local_path, e),
+            ))).expect("Failed to send message. This should never happen.");
+            continue;
+        }
+
+        let permit = task_sem.clone().acquire_owned().await.unwrap();
+        let ctx = ctx.clone();
+        let runtime = runtime.clone();
+        let http_executor = http_executor.clone();
+        let object_arc = Arc::new(object);
+
+        join_set.spawn(async move {
+            download_object(ctx, runtime, http_executor, object_arc).await;
+            drop(permit);
+        });
+    }
+
+        while let Some(_) = join_set.join_next().await {}
+}
+
+async fn download_object(
+    ctx: Arc<DownloadConfig>,
+    runtime: Arc<DownloadRuntime>,
+    http_executor: Arc<dyn HttpExecutor>,
+    object: Arc<S3Object>,
+) {
+    let multipart_integrity_verification = !ctx.md5_checksum_integrity_is_disabled && reconstructable_multipart_etag(&object);
+    let integrity_checking_possible = object.sha256_checksum.is_some();
+
+    if object.size == 0 {
+        let mut file = match File::create(&object.local_path) {
+            Ok(f) => f,
+            Err(e) => {
+                runtime.cc_tx.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(DiskIoError, format!("Failed to create file {:?}: {}", &object.local_path, e)))).expect("Failed to send message. This should never happen.");
+                return;
+            }
+        };
+
+        if let Some(mtime) = object.modified_time {
+            file.flush().expect("Should never fail");
+            let _ = file.set_modified(mtime); //I expect this to never fail, but we don't want to react to any error
+        }
+
+        runtime.cc_tx.send(CommandCenterEvent::FileTransferred()).expect("Failed to send message");
+    } else if multipart_integrity_verification || (ctx.md5_checksum_integrity_is_disabled && object.size > DOWNLOAD_MULTIPART_THRESHOLD as i64) || (!integrity_checking_possible && object.size > DOWNLOAD_MULTIPART_THRESHOLD as i64) { //if sha256_checksum is present without multipart-etag download the simple way
+        MultipartDownload::new(ctx, runtime, http_executor, object, multipart_integrity_verification)
+            .download_file()
+            .await;
+    } else {
+        //simple download
+        SinglepartDownload::new(ctx, runtime, http_executor, object)
+            .download_file()
+            .await;
+    }
 }
 
 async fn fetch_object_metadata_and_filter_already_downloaded(config: &Arc<DownloadConfig>, cc_tx: &UnboundedSender<CommandCenterEvent>, client: Arc<S3Client>, mut object_channel: Receiver<S3Object>, token: CancellationToken) -> Receiver<S3Object> {
@@ -160,7 +227,6 @@ async fn fetch_object_metadata_and_filter_already_downloaded(config: &Arc<Downlo
                             // Already downloaded, just update progress for the UI
                             cc_sender_clone.send(CommandCenterEvent::FileAlreadyAtTarget(object.size as u64)).expect("Failed to send message. This should never happen.");
                         }
-
                     }
                     Err(e) => {
                         cc_sender_clone.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Failed to get metadata for object: {}. Error: {}", object.key, e)))).expect("Failed to send message. This should never happen.");
@@ -199,268 +265,6 @@ fn should_download_object(object: &mut S3Object) -> bool {
         true
     };
     needs_download
-}
-
-async fn download_object(pool_client: Arc<HyperClient>, config: Arc<DownloadConfig>, object: S3Object, req_sem: Arc<Semaphore>, cc_sender: UnboundedSender<CommandCenterEvent>, download_file_concurrency: usize, disk_write_tx: Sender<WriteMsg>, cancellation_token: CancellationToken) {
-    let multipart_integrity_verification = !config.md5_checksum_integrity_is_disabled && reconstructable_multipart_etag(&object);
-
-    if object.size == 0 {
-        let mut file = match File::create(&object.local_path) {
-            Ok(f) => f,
-            Err(e) => {
-                cc_sender.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(DiskIoError, format!("Failed to create file {:?}: {}", &object.local_path, e)))).expect("Failed to send message. This should never happen.");
-                return;
-            }
-        };
-
-        if let Some(mtime) = object.modified_time {
-            file.flush().expect("Should never fail");
-            let _ = file.set_modified(mtime); //I expect this to never fail, but we don't want to react to any error
-        }
-
-        cc_sender.send(CommandCenterEvent::FileTransferred()).expect("Failed to send message");
-    } else if (object.size > DOWNLOAD_MULTIPART_THRESHOLD as i64 && !object.sha256_checksum.is_none()) || multipart_integrity_verification { //if sha256_checksum is present without multipart-etag download the simple way
-        let file_path = object.local_path.clone();
-        let key = object.aws_uri_encoded_key.clone();
-        let total_size = object.size as u64;
-
-        let file = match File::create(&file_path) {
-            Ok(f) => f,
-            Err(e) => {
-                cc_sender.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(DiskIoError, format!("Failed to create file {:?}: {}", file_path, e)))).expect("Failed to send message. This should never happen.");
-                return;
-            }
-        };
-
-        if let Err(e) = file.set_len(total_size) {
-            cc_sender.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(DiskIoError, format!("Failed to truncate file {:?} to {}: {}", file_path, total_size, e)))).expect("Failed to send message. This should never happen.");
-            return;
-        }
-
-        let file = Arc::new(file);
-
-        let ideal_chunk_size = total_size.div_ceil(download_file_concurrency as u64);
-        let mut chunk_size = std::cmp::max(ideal_chunk_size, DOWNLOAD_MULTIPART_THRESHOLD);
-        if multipart_integrity_verification {
-            chunk_size = object.chunk_size.unwrap() as u64;
-        } else {
-            cc_sender.send(CommandCenterEvent::Log(format!("Skipping integrity check for file: {}, etag: {}", key, object.etag.clone().unwrap()))).expect("Failed to send message"); //TODO JON: add a deeper log level
-        }
-        let num_parts = (total_size + chunk_size - 1) / chunk_size;
-
-        let hash_algo = if multipart_integrity_verification {
-            IntegrityAlgorithm::MD5
-        } else {
-            IntegrityAlgorithm::None
-        };
-
-        let download_result = download_files_in_part_and_check_integrity(&pool_client, &config, &object, &req_sem, &cc_sender, &disk_write_tx, multipart_integrity_verification, &key, total_size, file.clone(), chunk_size, num_parts, hash_algo.clone(), cancellation_token.clone()).await;
-
-        match download_result {
-            Ok(()) => {},
-
-            Err(IntegrityError(msg)) => {
-                cc_sender.send(CommandCenterEvent::Log(format!("Failed to verify {}: {}. Attempting again as it might have been corrupted during transfer.", object.key, msg))).expect("Failed to send message. This should never happen.");
-
-                let integrity_result = download_files_in_part_and_check_integrity(&pool_client, &config, &object, &req_sem, &cc_sender, &disk_write_tx, multipart_integrity_verification, &key, total_size, file, chunk_size, num_parts, hash_algo, cancellation_token).await;
-
-                if let Err(e) = integrity_result {
-                    cc_sender.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Failed to download file: {}. Error: {}", object.key, e)))).expect("Failed to send message. This should never happen.");
-                }
-            }
-
-            Err(e) => {
-                cc_sender.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Failed to download file: {}. Error: {}", object.key, e)))).expect("Failed to send message. This should never happen.");
-                return;
-            }
-        }
-    } else {
-        //simple download
-        let file_info = Arc::new(FileInfo {
-            file_path: object.local_path.clone(),
-            aws_uri_encoded_key: object.aws_uri_encoded_key.clone(),
-            key: object.key.clone(),
-            file_size: object.size as u64,
-            modified_time: object.modified_time,
-        });
-
-        let canonical_uri = Arc::new(format!("/{}/{}", &config.bucket, object.aws_uri_encoded_key));
-        let query_uri = String::new();
-
-        let download_result = download_full_file_and_check_integrity(pool_client.clone(), config.clone(), object.clone(), req_sem.clone(), cc_sender.clone(), disk_write_tx.clone(), file_info.clone(), canonical_uri.clone(), query_uri.clone(), cancellation_token.clone()).await;
-        match download_result {
-            Ok(()) => {},
-
-            Err(IntegrityError(msg)) => {
-                cc_sender.send(CommandCenterEvent::Log(format!("Failed to verify {}: {}. Attempting again as it might have been corrupted during transfer.", object.key, msg))).expect("Failed to send message. This should never happen.");
-
-                let integrity_result = download_full_file_and_check_integrity(pool_client, config, object.clone(), req_sem, cc_sender.clone(), disk_write_tx, file_info, canonical_uri, query_uri, cancellation_token).await;
-
-                if let Err(e) = integrity_result {
-                    cc_sender.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Failed to download file: {}. Error: {}", object.key, e)))).expect("Failed to send message. This should never happen.");
-                }
-            },
-
-            Err(e) => {
-                cc_sender.send(CommandCenterEvent::FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Failed to download file: {}. Error: {}", object.key, e)))).expect("Failed to send message. This should never happen.");
-            }
-        }
-    }
-}
-
-async fn download_full_file_and_check_integrity(pool_client: Arc<HyperClient>, config: Arc<DownloadConfig>, object: S3Object, req_sem: Arc<Semaphore>, cc_sender: UnboundedSender<CommandCenterEvent>, disk_write_tx: Sender<WriteMsg>, file_info: Arc<FileInfo>, canonical_uri: Arc<String>, query_uri: String, cancellation_token: CancellationToken) -> Result<(), SnowCopyError> {
-    let cc_sender_clone = cc_sender.clone();
-    let retry_cc_sender = cc_sender.clone();
-    let result = select! {
-        _ = cancellation_token.cancelled() => {
-            return Err(SnowCopyError::Canceled);
-        },
-
-        result = retry_on_failure_async(move || {
-            let config = config.clone();
-            let file_info = file_info.clone();
-            let pool_client = pool_client.clone();
-            let canonical_uri = canonical_uri.clone();
-            let query_uri = query_uri.clone();
-            let req_sem = req_sem.clone();
-            let disk_write_tx = disk_write_tx.clone();
-            let cc_sender_clone = cc_sender_clone.clone();
-
-            async move {
-                http_layer::download::get_file(config, file_info, &pool_client, &canonical_uri, &query_uri, req_sem, disk_write_tx, cc_sender_clone).await
-            }
-        }, retry_cc_sender,format!("Downloading {}", object.key)) => result
-    };
-
-    match result {
-        Ok(hash) => {
-            if let Some(sha256) = hash {
-                if object.sha256_checksum.is_some() {
-                    let sha256_expected = object.sha256_checksum.unwrap();
-                    if sha256_expected != sha256 {
-                        let error_msg = format!(
-                            "Integrity check failed for {}. Expected {}, got {}",
-                            object.key, sha256_expected, sha256
-                        );
-                        cc_sender.send(CommandCenterEvent::Log(error_msg.clone())).expect("Failed to send message");
-                        return Err(IntegrityError(error_msg));
-                    } else {
-                        cc_sender.send(CommandCenterEvent::FileIntegrityChecked(true)).expect("Failed to send message");
-                    }
-                } else {
-                    cc_sender.send(CommandCenterEvent::Log(format!("Skipping integrity check for file with no SHA256 checksum: {}", object.key))).expect("Failed to send message"); //TODO JON: add a deeper log level
-                    //silence, as we don't have info to do the check
-                }
-            }
-        }
-        Err(e) => {
-            return Err(e);
-        }
-    }
-
-    Ok(())
-}
-
-async fn download_files_in_part_and_check_integrity(pool_client: &Arc<HyperClient>, config: &Arc<DownloadConfig>, object: &S3Object, req_sem: &Arc<Semaphore>, cc_sender: &UnboundedSender<CommandCenterEvent>, disk_write_tx: &Sender<WriteMsg>, multipart_integrity_verification: bool, key: &String, total_size: u64, file: Arc<File>, chunk_size: u64, num_parts: u64, hash_algo: IntegrityAlgorithm, cancellation_token: CancellationToken) -> Result<(), SnowCopyError> {
-    let mut download_set = download_file_in_parts(&pool_client, &config, &object, &req_sem, &cc_sender, &disk_write_tx, &config.bucket, &key, total_size, file, chunk_size, num_parts, hash_algo, cancellation_token);
-
-    let mut part_hashes = vec![None; num_parts as usize];
-    while let Some(res) = download_set.join_next().await {
-        match res {
-            Ok(Ok((part_index, _bytes, hash))) => {
-                part_hashes[part_index as usize] = hash; //Maintain part order to ensure correct integrity verification
-            }
-            Ok(Err(SnowCopyError::Canceled)) => {
-                return Ok(());
-            }
-            Ok(Err(e)) => {
-                return Err(e);
-            }
-            Err(e) => {
-                cc_sender.send(FatalErrorEvent(UserFacingError::new(RequestFailure, format!("Failed to join tasks: {e}")))).expect("Failed to send fatal error event");
-            }
-        }
-    }
-
-    if multipart_integrity_verification {
-        let part_md5s: Vec<Vec<u8>> = part_hashes
-            .into_iter()
-            .map(|h| {
-                hex::decode(h.expect("All parts must have a hash if integrity verification is enabled"))
-                    .expect("Hash should be valid hex")
-            })
-            .collect();
-
-        let reconstructed_etag = http_layer::integrity::reconstruct_multipart_etag(&part_md5s);
-        let expected_etag = object.etag.as_ref().map(|e| e.trim_matches('"')).unwrap_or("");
-
-        if reconstructed_etag != expected_etag {
-            let error_msg = format!(
-                "Integrity check failed for {}. Expected {}, got {}",
-                key, expected_etag, reconstructed_etag
-            );
-            cc_sender.send(CommandCenterEvent::Log(error_msg.clone())).expect("Failed to send message");
-            return Err(IntegrityError(error_msg));
-        } else {
-            cc_sender.send(CommandCenterEvent::FileIntegrityChecked(true)).expect("Failed to send message");
-        }
-    }
-
-    Ok(())
-}
-
-fn download_file_in_parts(pool_client: &Arc<HyperClient>, config: &Arc<DownloadConfig>, object: &S3Object, req_sem: &Arc<Semaphore>, cc_sender: &UnboundedSender<CommandCenterEvent>, disk_write_tx: &Sender<WriteMsg>, bucket: &String, key: &String, total_size: u64, file: Arc<File>, chunk_size: u64, num_parts: u64, hash_algo: IntegrityAlgorithm, cancellation_token: CancellationToken) -> JoinSet<Result<(u64, u64, Option<String>), SnowCopyError>> {
-    let tracker = Arc::new(FileCompletionTracker {
-        pending_bytes_to_be_written: std::sync::atomic::AtomicU64::new(total_size),
-        mtime: object.modified_time,
-        total_size,
-    });
-
-    let mut download_set = JoinSet::new();
-    let canonical_uri = Arc::new(format!("/{}/{}", bucket, key));
-
-    for i in 0..num_parts {
-        let start = i * chunk_size;
-        let end = std::cmp::min(start + chunk_size - 1, total_size - 1);
-
-        let config = config.clone();
-        let pool_client = pool_client.clone();
-        let req_sem = req_sem.clone();
-        let canonical_uri = canonical_uri.clone();
-        let file = file.clone();
-        let disk_write_tx = disk_write_tx.clone();
-        let tracker = tracker.clone();
-        let hash_algo = hash_algo.clone();
-
-        let cc_sender = cc_sender.clone();
-        let cancellation_token = cancellation_token.clone();
-        download_set.spawn(async move {
-            let res = select! {
-                res = retry_on_failure_async(|| {
-                    let config = config.clone();
-                    let pool_client = pool_client.clone();
-                    let req_sem = req_sem.clone();
-                    let canonical_uri = canonical_uri.clone();
-                    let file = file.clone();
-                    let disk_write_tx = disk_write_tx.clone();
-                    let tracker = tracker.clone();
-                    let hash_algo = hash_algo.clone();
-                    let cc_sender = cc_sender.clone();
-
-                    async move {
-                        http_layer::download::download_file_range(start, end, config, &pool_client, req_sem, &canonical_uri, file, disk_write_tx, tracker, hash_algo, cc_sender).await
-                    }
-                }, cc_sender.clone(),format!("Downloading part (bytes {} to {}) of {}", start, end, canonical_uri)) => res,
-
-                _ = cancellation_token.cancelled() => {
-                    return Err(SnowCopyError::Canceled);
-                }
-            };
-
-            res.map(|(bytes, hash)| (i, bytes, hash))
-        });
-    }
-    download_set
 }
 
 pub fn spawn_global_writers(
@@ -522,4 +326,430 @@ impl WriteAt for File {
 
 trait WriteAt { //Abstract to make it more testable
     fn write_at_offset(&self, buf: &[u8], offset: u64) -> std::io::Result<usize>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::download_multipart::MultipartDownload;
+    use crate::download_singlepart::SinglepartDownload;
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::http::HeaderValue;
+    use hyper::{HeaderMap, StatusCode};
+    use openssl::hash::MessageDigest;
+    use std::collections::HashSet;
+    use std::convert::Infallible;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::SystemTime;
+    use tokio::sync::Semaphore;
+    use tokio::sync::mpsc::{self, UnboundedSender};
+    use tokio_util::sync::CancellationToken;
+    use util_layer::cc_util::CommandCenterEvent;
+    use util_layer::download::WriteMsg;
+    use util_layer::traits::MockHttpExecutor;
+    use util_layer::{
+        DownloadConfig, EndpointConfig, HttpExecutorResponse, HttpExecutorStreamingResponse,
+        S3Object,
+    };
+
+    // Helper functions
+    fn test_download_config(config: Option<DownloadConfig>) -> DownloadConfig {
+        config.unwrap_or(DownloadConfig {
+            endpoint: EndpointConfig {
+                s3_access_key: String::new(),
+                s3_secret_key: String::new(),
+                s3_url: String::from("https://localhost.test"),
+                s3_region: String::from("us-east-1"),
+            },
+            md5_checksum_integrity_is_disabled: true,
+            file_limit_overwrite: None,
+            req_limit_overwrite: None,
+            download_concurrency_overwrite: None,
+            quiet: false,
+            stats: false,
+            use_unsafe_http: true,
+            verbose: false,
+            open_file_limit_overwrite: None,
+            bucket: String::from("test-bucket"),
+            local_path: PathBuf::new(),
+            prefix: String::new(),
+        })
+    }
+
+    fn test_s3_object(
+        key: &str,
+        size: i64,
+        sha256: Option<String>,
+        etag: Option<String>,
+    ) -> Arc<S3Object> {
+        Arc::new(S3Object {
+            key: key.to_string(),
+            aws_uri_encoded_key: key.to_string(),
+            local_path: PathBuf::from(key),
+            size,
+            modified_time: None,
+            chunk_size: None,
+            etag,
+            sha256_checksum: sha256,
+        })
+    }
+
+    fn test_download_runtime(
+        cc_tx: UnboundedSender<CommandCenterEvent>,
+        disk_write_tx: mpsc::Sender<WriteMsg>,
+    ) -> Arc<DownloadRuntime> {
+        Arc::new(DownloadRuntime {
+            req_sem: Arc::new(Semaphore::new(10)),
+            disk_write_tx,
+            cc_tx,
+            cancellation_token: CancellationToken::new(),
+            download_file_concurrency: 2,
+        })
+    }
+
+    fn mock_http_executor(response_body: Vec<u8>) -> MockHttpExecutor {
+        let mut mock_http_executor = MockHttpExecutor::new();
+        let body_bytes = Bytes::from(response_body.clone());
+        let body_vec = response_body;
+
+        mock_http_executor.expect_execute_await().returning(move |_| {
+            let body = body_vec.clone();
+            Box::pin(async move {
+                let mut headers = HeaderMap::new();
+                headers.insert("etag", HeaderValue::from_str("etagValue").unwrap());
+                Ok(HttpExecutorResponse {
+                    status: StatusCode::OK,
+                    headers,
+                    body,
+                })
+            })
+        });
+
+        mock_http_executor.expect_execute_stream().returning(move |_| {
+            let body = body_bytes.clone();
+            Box::pin(async move {
+                let mut headers = HeaderMap::new();
+                headers.insert("etag", HeaderValue::from_str("etagValue").unwrap());
+
+                let body = Full::new(body)
+                    .map_err(|never: Infallible| match never {})
+                    .boxed();
+
+                Ok(HttpExecutorStreamingResponse {
+                    status: StatusCode::OK,
+                    headers,
+                    body,
+                })
+            })
+        });
+
+        mock_http_executor
+    }
+
+    // Singlepart tests
+    #[tokio::test]
+    async fn singlepart_download_passes() {
+        let (cc_tx, mut cc_rx) = mpsc::unbounded_channel();
+        let (disk_write_tx, mut disk_write_rx) = mpsc::channel(100);
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("singlepart_test.bin");
+
+        let body = vec![1u8, 2, 3, 4, 5];
+        let file_size = body.len() as i64;
+        let sha256 = hex::encode(openssl::hash::hash(MessageDigest::sha256(), &body).unwrap());
+
+        let mut object = (*test_s3_object("singlepart_test.bin", file_size, Some(sha256), None)).clone();
+        object.local_path = file_path;
+        let object = Arc::new(object);
+
+        let config = Arc::new(test_download_config(None));
+        let runtime = test_download_runtime(cc_tx, disk_write_tx);
+        let mock_http = mock_http_executor(body.clone());
+
+        let download = SinglepartDownload::new(config, runtime, Arc::new(mock_http), object);
+        download.download_file().await;
+
+        let mut received_bytes = Vec::new();
+        while let Ok((_file, offset, data, _tracker)) = disk_write_rx.try_recv() {
+            assert_eq!(offset, 0);
+            received_bytes.extend_from_slice(&data);
+        }
+        assert_eq!(received_bytes, body);
+
+        let mut saw_integrity_checked = false;
+
+        while let Ok(event) = cc_rx.try_recv() {
+            match event {
+                CommandCenterEvent::FileIntegrityChecked(true) => {
+                    saw_integrity_checked = true;
+                }
+                CommandCenterEvent::FatalErrorEvent(err) => {
+                    panic!("unexpected fatal error: {:?}", err);
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_integrity_checked);
+    }
+
+    #[tokio::test]
+    async fn singlepart_download_integrity_mismatch_retries_and_logs() {
+        let (cc_tx, mut cc_rx) = mpsc::unbounded_channel();
+        let (disk_write_tx, mut _disk_write_rx) = mpsc::channel(100);
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("singlepart_mismatch.bin");
+
+        let body = vec![1u8, 2, 3, 4, 5];
+        let file_size = body.len() as i64;
+        let expected_wrong_sha256 = "0000000000000000000000000000000000000000000000000000000000000000".to_string();
+
+        let mut object = (*test_s3_object("singlepart_mismatch.bin", file_size, Some(expected_wrong_sha256), None)).clone();
+        object.local_path = file_path;
+        let object = Arc::new(object);
+
+        let config = Arc::new(test_download_config(None));
+        let runtime = test_download_runtime(cc_tx, disk_write_tx);
+        let mock_http = mock_http_executor(body.clone());
+
+        let download = SinglepartDownload::new(config, runtime, Arc::new(mock_http), object);
+        download.download_file().await;
+
+        let mut log_messages = Vec::new();
+        let mut saw_integrity_checked = false;
+
+        while let Ok(event) = cc_rx.try_recv() {
+            match event {
+                CommandCenterEvent::Log(msg) => {
+                    log_messages.push(msg);
+                }
+                CommandCenterEvent::FileIntegrityChecked(true) => {
+                    saw_integrity_checked = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(!saw_integrity_checked, "integrity check should not pass on mismatch");
+        assert!(
+            log_messages.iter().any(|msg| msg.contains("Integrity check failed")),
+            "expected integrity check failed log"
+        );
+        assert!(
+            log_messages.iter().any(|msg| msg.contains("Attempting again")),
+            "expected retry log"
+        );
+    }
+
+    #[tokio::test]
+    async fn singlepart_download_handles_cancellation() {
+        let (cc_tx, _cc_rx) = mpsc::unbounded_channel();
+        let (disk_write_tx, _disk_write_rx) = mpsc::channel(100);
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("singlepart_cancelled.bin");
+
+        let body = vec![1u8, 2, 3, 4, 5];
+        let file_size = body.len() as i64;
+
+        let mut object = (*test_s3_object("singlepart_cancelled.bin", file_size, None, None)).clone();
+        object.local_path = file_path;
+        let object = Arc::new(object);
+
+        let config = Arc::new(test_download_config(None));
+        let runtime = test_download_runtime(cc_tx, disk_write_tx);
+        runtime.cancellation_token.cancel();
+
+        let mock_http = mock_http_executor(body.clone());
+        let download = SinglepartDownload::new(config, runtime, Arc::new(mock_http), object);
+
+        // Should return cleanly without panic or hang
+        download.download_file().await;
+    }
+
+    // Multipart tests
+    #[tokio::test]
+    async fn multipart_download_passes() {
+        let (cc_tx, mut cc_rx) = mpsc::unbounded_channel();
+        let (disk_write_tx, mut disk_write_rx) = mpsc::channel(100);
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("multipart_test.bin");
+
+        let chunk_size = 10usize;
+        let num_parts = 2;
+        let total_size = (chunk_size * num_parts) as i64;
+        let part_body = vec![42u8; chunk_size];
+
+        let part_md5 = openssl::hash::hash(MessageDigest::md5(), &part_body).unwrap().to_vec();
+        let expected_etag = http_layer::integrity::reconstruct_multipart_etag(&[part_md5.clone(), part_md5.clone()]);
+
+        let mut object = (*test_s3_object("multipart_test.bin", total_size, None, Some(format!("\"{}\"", expected_etag)))).clone();
+        object.local_path = file_path;
+        object.chunk_size = Some(chunk_size);
+        let object = Arc::new(object);
+
+        let config = Arc::new(test_download_config(None));
+        let runtime = test_download_runtime(cc_tx, disk_write_tx);
+        let mock_http = mock_http_executor(part_body);
+
+        let download = MultipartDownload::new(config, runtime, Arc::new(mock_http), object, true);
+        download.download_file().await;
+
+        let mut received_offsets = Vec::new();
+        let mut total_bytes_received = 0;
+        while let Ok((_file, offset, data, _tracker)) = disk_write_rx.try_recv() {
+            received_offsets.push(offset);
+            total_bytes_received += data.len();
+        }
+        received_offsets.sort();
+        assert_eq!(received_offsets, vec![0, 10]);
+        assert_eq!(total_bytes_received, total_size as usize);
+
+        let mut saw_integrity_checked = false;
+        while let Ok(event) = cc_rx.try_recv() {
+            match event {
+                CommandCenterEvent::FileIntegrityChecked(true) => {
+                    saw_integrity_checked = true;
+                }
+                CommandCenterEvent::FatalErrorEvent(err) => {
+                    panic!("unexpected fatal error: {:?}", err);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_integrity_checked);
+    }
+
+    #[tokio::test]
+    async fn multipart_download_etag_verification_failure() {
+        let (cc_tx, mut cc_rx) = mpsc::unbounded_channel();
+        let (disk_write_tx, mut _disk_write_rx) = mpsc::channel(100);
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("multipart_mismatch.bin");
+
+        let chunk_size = 10usize;
+        let num_parts = 2;
+        let total_size = (chunk_size * num_parts) as i64;
+        let part_body = vec![42u8; chunk_size];
+
+        let invalid_etag = "\"00000000000000000000000000000000-2\"".to_string();
+
+        let mut object = (*test_s3_object("multipart_mismatch.bin", total_size, None, Some(invalid_etag))).clone();
+        object.local_path = file_path;
+        object.chunk_size = Some(chunk_size);
+        let object = Arc::new(object);
+
+        let config = Arc::new(test_download_config(None));
+        let runtime = test_download_runtime(cc_tx, disk_write_tx);
+        let mock_http = mock_http_executor(part_body);
+
+        let download = MultipartDownload::new(config, runtime, Arc::new(mock_http), object, true);
+        download.download_file().await;
+
+        let mut log_messages = Vec::new();
+        let mut saw_integrity_checked = false;
+
+        while let Ok(event) = cc_rx.try_recv() {
+            match event {
+                CommandCenterEvent::Log(msg) => {
+                    log_messages.push(msg);
+                }
+                CommandCenterEvent::FileIntegrityChecked(true) => {
+                    saw_integrity_checked = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(!saw_integrity_checked);
+        assert!(
+            log_messages.iter().any(|msg| msg.contains("Integrity check failed")),
+            "expected integrity check failure log"
+        );
+        assert!(
+            log_messages.iter().any(|msg| msg.contains("Attempting again")),
+            "expected retry log"
+        );
+    }
+
+    // Utility / Metadata Filtering tests
+    #[test]
+    fn should_download_object_when_file_missing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("non_existent_file.bin");
+
+        let mut object = (*test_s3_object("non_existent_file.bin", 100, None, None)).clone();
+        object.local_path = file_path;
+
+        assert!(should_download_object(&mut object));
+    }
+
+    #[test]
+    fn should_download_object_skips_when_size_and_mtime_match() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("existing_matching.bin");
+        fs::write(&file_path, b"0123456789").unwrap();
+
+        let metadata = fs::metadata(&file_path).unwrap();
+        let mtime = metadata.modified().unwrap();
+
+        let mut object = (*test_s3_object("existing_matching.bin", 10, None, None)).clone();
+        object.local_path = file_path;
+        object.modified_time = Some(mtime);
+
+        assert!(!should_download_object(&mut object));
+    }
+
+    #[test]
+    fn should_download_object_downloads_when_size_or_mtime_differs() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("existing_diff.bin");
+        fs::write(&file_path, b"0123456789").unwrap();
+
+        let metadata = fs::metadata(&file_path).unwrap();
+        let mtime = metadata.modified().unwrap();
+
+        // Size differs
+        let mut object_diff_size = (*test_s3_object("existing_diff.bin", 20, None, None)).clone();
+        object_diff_size.local_path = file_path.clone();
+        object_diff_size.modified_time = Some(mtime);
+        assert!(should_download_object(&mut object_diff_size));
+
+        // Mtime differs
+        let mut object_diff_mtime = (*test_s3_object("existing_diff.bin", 10, None, None)).clone();
+        object_diff_mtime.local_path = file_path.clone();
+        object_diff_mtime.modified_time = Some(SystemTime::UNIX_EPOCH);
+        assert!(should_download_object(&mut object_diff_mtime));
+
+        // Mtime missing on S3 object
+        let mut object_no_mtime = (*test_s3_object("existing_diff.bin", 10, None, None)).clone();
+        object_no_mtime.local_path = file_path;
+        object_no_mtime.modified_time = None;
+        assert!(should_download_object(&mut object_no_mtime));
+    }
+
+    #[test]
+    fn ensure_parent_dirs_exist_creates_directories_and_caches() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target_file = temp_dir.path().join("dir_a").join("dir_b").join("file.bin");
+        let mut created_dirs = HashSet::new();
+
+        let parent = target_file.parent().unwrap().to_path_buf();
+        assert!(!parent.exists());
+
+        ensure_parent_dirs_exist(&target_file, &mut created_dirs).unwrap();
+
+        assert!(parent.exists());
+        assert!(created_dirs.contains(&parent));
+
+        // Second call uses cache and succeeds
+        ensure_parent_dirs_exist(&target_file, &mut created_dirs).unwrap();
+    }
 }

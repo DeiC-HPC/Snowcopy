@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
 
 mod common;
 use crate::common::test_constants::{DEFAULT_S3_PROFILE, INTEGRITY_RETRY_ATTEMPT_MESSAGE};

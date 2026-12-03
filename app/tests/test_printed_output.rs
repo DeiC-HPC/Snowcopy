@@ -1,7 +1,7 @@
+use crate::common::test_constants::DEFAULT_S3_PROFILE;
 use crate::common::test_environment::get_default_test_env;
 use std::collections::HashMap;
 use util_layer::error_codes::ErrorCode::RequestFailure;
-use crate::common::test_constants::DEFAULT_S3_PROFILE;
 
 mod common;
 

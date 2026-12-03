@@ -1,11 +1,11 @@
 mod common;
 
-use crate::common::test_environment::get_default_test_env;
-use std::collections::HashMap;
-use regex::Regex;
-use util_layer::constants::CHUNK_SIZE;
 use crate::common::proxy_handler::RequestCounts;
+use crate::common::test_environment::get_default_test_env;
 use crate::common::test_snowcopy_runner::SnowcopyOutput;
+use regex::Regex;
+use std::collections::HashMap;
+use util_layer::constants::CHUNK_SIZE;
 
 #[tokio::test]
 async fn test_verbose_mode_prints_all_requests() {

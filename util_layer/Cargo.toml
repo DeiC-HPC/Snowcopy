@@ -10,7 +10,10 @@ serde_json = { workspace = true }
 url = { workspace = true }
 tokio = { workspace = true }
 hyper = { workspace = true }
+hyper-rustls = { workspace = true }
 bytes = { workspace = true }
 openssl = { workspace = true }
 hyper-util = { workspace = true }
 aws-sdk-s3 = { workspace = true }
+http-body-util = { workspace = true }
+mockall = { workspace = true }

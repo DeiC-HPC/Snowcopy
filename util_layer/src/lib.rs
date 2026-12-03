@@ -7,10 +7,14 @@ pub mod snow_errors;
 pub mod download;
 pub mod url_encoder;
 pub mod error_codes;
+pub mod traits;
 pub mod url_parser;
 pub mod snowcopy_result;
 pub mod debug;
 
+use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
+use hyper::{Error, HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,6 +52,20 @@ impl Default for EndpointConfig {
             s3_region: default_region(),
         }
     }
+}
+
+pub type StreamingBody = BoxBody<Bytes, std::io::Error>;
+pub type ResponseStreamingBody = BoxBody<Bytes, Error>;
+pub struct HttpExecutorResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+pub struct HttpExecutorStreamingResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: ResponseStreamingBody,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

@@ -1,11 +1,11 @@
-use chrono::Local;
+use jiff::ZonedDateTime;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use std::sync::{Arc, Mutex};
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
-use std::io::IsTerminal;
 pub(crate) use util_layer::ui::UiEvent;
 
 struct ProgressBarUiInner {
@@ -212,7 +212,7 @@ impl ProgressBarUi {
                         };
                         match &ev {
                             UiEvent::Println(msg) => {
-                                let timestamp = Local::now().format("%H:%M:%S");
+                                let timestamp = ZonedDateTime::now().strftime("%H:%M:%S");
                                 if inner.is_terminal {
                                     inner.mp.println(format!("[{}] {}", timestamp, msg)).unwrap();
                                 } else {
@@ -235,9 +235,9 @@ impl ProgressBarUi {
             inner.completed.store(true, Ordering::SeqCst);
             if !inner.is_terminal {
                 if inner.destination_checker_visible.load(Ordering::SeqCst) {
-                    eprintln!("[{}] Total:    {}", Local::now().format("%H:%M:%S"), inner.destination_checker_pb.message());
+                    eprintln!("[{}] Total:    {}", ZonedDateTime::now().strftime("%H:%M:%S"), inner.destination_checker_pb.message());
                 }
-                eprintln!("[{}] Transfer: {}: {}", Local::now().format("%H:%M:%S"), inner.transfer_pb.prefix(), inner.transfer_pb.message());
+                eprintln!("[{}] Transfer: {}: {}", ZonedDateTime::now().strftime("%H:%M:%S"), inner.transfer_pb.prefix(), inner.transfer_pb.message());
             }
         });
         (ui_tx, handle)
@@ -339,7 +339,7 @@ mod tests {
     #[tokio::test]
     async fn test_pb_ui_actual_rendered_output() {
         use indicatif::{InMemoryTerm, ProgressDrawTarget};
-        
+
         let term = InMemoryTerm::new(10, 100);
         let mp = MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(term.clone())));
         

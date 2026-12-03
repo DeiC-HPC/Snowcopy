@@ -1,6 +1,6 @@
 [package]
 name = "snowcopy"
-version = "0.1.6"
+version = "0.1.7"
 license.workspace = true
 edition.workspace = true
 
@@ -15,10 +15,11 @@ tracing-subscriber = { workspace = true }
 walkdir = { workspace = true }
 indicatif = { workspace = true }
 sysinfo = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 hex = { workspace = true }
 tokio-util = { workspace = true }
 serde = { workspace = true }
+openssl = { workspace = true }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 jemallocator = { workspace = true }
@@ -36,3 +37,5 @@ http = { workspace = true }
 aws-config = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 regex = { workspace = true }
+openssl = { workspace = true }
+tempfile = { workspace = true }

@@ -102,7 +102,7 @@ impl CC for CommandCenter {
 
         let mode = self.mode.clone();
         let stats = self.stats;
-        let quiet = self.quiet;
+        let _quiet = self.quiet;
         let cancellation_token_of_all_ongoing_tasks = self.cancellation_token_of_all_ongoing_tasks.clone();
         let handle = tokio::task::spawn(async move {
             let mut file_transferred_count = 0u64;
@@ -183,7 +183,7 @@ impl CC for CommandCenter {
                 ui.finish(&Status::Finished.to_string()); //This must be done after the UI thread is done, as we experienced incorrect reporting due to race conditions otherwise
             }
 
-            if mode == Mode::Download && file_transferred_count > 0 && file_transferred_count != total_integrity_checked_files {
+            if mode == Mode::Download && ((file_transferred_count > 0 && file_transferred_count != total_integrity_checked_files) || stats) {
                 println!("Total files integrity checked: {}/{}", total_integrity_checked_files, file_transferred_count);
             }
 

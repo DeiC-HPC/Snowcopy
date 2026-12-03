@@ -2,8 +2,8 @@ use crate::constants::MAX_REQUEST_AMOUNT;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use sysinfo::{Disks, Networks, System};
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Semaphore;
+use tokio::sync::mpsc::UnboundedSender;
 use util_layer::cc_util::CommandCenterEvent;
 use util_layer::{DownloadConfig, UploadConfig};
 

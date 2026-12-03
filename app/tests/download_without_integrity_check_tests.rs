@@ -1,10 +1,10 @@
 mod common;
 
-use std::collections::HashMap;
+use crate::common::test_constants::{S3_ACCESS_KEY, S3_SECRET_KEY};
 use aws_sdk_s3::primitives::ByteStream;
 use common::test_environment::get_default_test_env;
+use std::collections::HashMap;
 use util_layer::constants::{CHUNK_SIZE, DOWNLOAD_MULTIPART_THRESHOLD};
-use crate::common::test_constants::{S3_ACCESS_KEY, S3_SECRET_KEY};
 
 #[tokio::test]
 async fn test_download_of_files_uploaded_by_other_tools() {
