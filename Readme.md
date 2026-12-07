@@ -8,6 +8,8 @@ Main features:
 * Graphic tui for easy config management
 * Incremental transfers: only transfer files not already the destination
 
+If you are new to command line tools like this, please check out our [beginners guide](https://deic-hpc.github.io/snowcopy-beginner-guide/Introduction.html) for a basic introduction.
+
 ## Alpha limitation
 There are some known limitations in the alpha, with the current features:
 
@@ -30,7 +32,7 @@ Which will display a clickable TUI for the user to input the credentials and URL
 ![config tui](readme/config-example.png)
 
 
-When transferring files, snowcopy uses the [src:dst] pattern:
+When transferring files, snowcopy uses the \[src:dst\] pattern:
 
 ```
 Upload (will automatically create bucket if needed):
@@ -75,7 +77,8 @@ For downloads, snowcopy stores the necessary metadata (as part of upload) to ver
 If there is a mismatch between the hash and the transferred content, the transfer will be retried. If the missmatch is persistent, then snowcopy will abort the transfer with a non-zero exit code.
 
 ## Benchmarking
-TODO: Coming soon
+![](readme/karolina_throughput_benchmark.png)
+We compare transfer speed of snowcopy with great tools like s5cmd and rclone. Methodology and results can be seen [here](https://deic-hpc.github.io/snowcopy-benchmarks/index.html).
 
 
 ## Error codes
@@ -98,6 +101,7 @@ A fatal error will be shown when an irrecoverable situation is encountered. An e
   HttpUnsafeError = 5
   SkippedInvalidKeysDownload = 6
   AlphaFileSizeLimitExceeded = 7
+  IntegrityError = 8
  ```
 
 ## Goal and non-goals
